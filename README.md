@@ -87,6 +87,23 @@ opt.step()
 
 In the NextGen trainer: `PYRAGATE_NG_R4_BLAPO=1 python -m nextgen.train ...` (native path auto-enables when the DLL is present). `SNOR_R4_NATIVE=0` forces the Python reference for parity.
 
+### Native CUDA backend — v2 correctness rewrite (source-level)
+
+The first CUDA port was not slow — it was **wrong**, in six independent ways. All six are fixed in `snor/native/blapo_cuda.{cu,cpp}` + `snor/cuda_backend.py`:
+
+| # | Bug (v1) | Consequence | Fix (v2) |
+|---|---|---|---|
+| 1 | `grid = dim3(nblocks, workers)` and each CTA ran the *whole* update loop | every block written `workers` (256/512) times per step; EMA advanced the same number of times | `grid = (nblocks, 1)`; `workers` demoted to an INE bucket count with `bucket = b % workers` |
+| 2 | element offset used the **global** block id `b * k` | every parameter after the first read/wrote out of bounds | explicit `boff[b]` / `blen[b]` arrays decouple global id from the offset inside the owning parameter |
+| 3 | state pointers read from `self.state[p].get("v_opt")`, which is `None` on step 1 | null `.data_ptr()` | per-block state buffers `v_opt[b]` / `v_raw[b]` / …; `self.state[p]` no longer participates |
+| 4 | `cuda_recalib` zeroed `S_group`, then called `ine_final` with an all-zero partial buffer | recalibration overwrote itself: `S_group[g] = 0`, `rgroup[g] = sqrt(eps_w)` | dedicated `blapo_cuda_recalib_final` computes `rgroup = sqrt(S_group/rcount + eps_w)` |
+| 5 | kernel took `float*` for grad and weight | bf16 parameters reinterpreted as float garbage | templated dispatch `float` / `__nv_bfloat16` / `__half`, compute in FP32, store back in native dtype, unsupported dtypes raise |
+| 6 | weight decay absent from the signature | the contract's `a_g` factor never existed | per-group `a_g = exp(-lr·wd)` or `1-lr·wd`, clamped to [0,1], passed as `agg[ngroups]` |
+
+Also in v2: `use_trust_ratio` is actually implemented (v1 silently ignored it); per-element valid gating `isfinite(g) & isfinite(w)` excludes invalid positions from stats and keeps their old weight, matching the Python reference; reduction syncs cut from 16+ to 4 (four statistics packed into one `block_sum4`, warp shuffle + 2 `__syncthreads`); the finite scan is now one CTA per block with threads over elements instead of one thread serially scanning everything; `ptrs` is passed as an int64 device tensor rather than rebuilt into a 2.27M-entry host vector every step; block sizing matches `r4_blapo._block_count` (harmonic mean for 2D+, not `max(block_min, n)` which collapsed large matrices to a single block); `state_dict` records the block signature and refuses a mismatched checkpoint.
+
+**Honest boundary:** this machine is AMD ROCm and has no `nvcc`. v2 is a source-level correctness fix cross-checked against `docs/SHARED_NUMERICAL_CONTRACT.md`, **not a compiled-and-tested binary**. NV-side still needs `build_blapo_cuda.py --ci-check` (sm_86/89/120), numeric parity against `r4_blapo.py`, Compute Sanitizer, and Nsight Compute. See `docs/CUDA_BACKEND_STATUS.md`.
+
 ### Backend / platform
 
 - Windows ROCm: prebuilt `snor/native/*.dll`, raw HIP + ctypes FFI (no pybind).
@@ -195,6 +212,23 @@ opt.step()
 ```
 
 在 NextGen 训练器中：`PYRAGATE_NG_R4_BLAPO=1 python -m nextgen.train ...`（检测到 DLL 时原生路径自动启用）。`SNOR_R4_NATIVE=0` 强制走 Python 参考实现做 parity 对照。
+
+### 原生 CUDA 后端 —— v2 正确性重写（源码层）
+
+第一版 CUDA 移植不是慢，是**算错**，六处独立错误。全部在 `snor/native/blapo_cuda.{cu,cpp}` + `snor/cuda_backend.py` 中修复：
+
+| # | v1 的 bug | 后果 | v2 修法 |
+|---|---|---|---|
+| 1 | `grid = dim3(nblocks, workers)`，每个 CTA 都跑完整更新循环 | 每块每步被写 `workers`（256/512）次，EMA 状态被推进同样次数 | `grid = (nblocks, 1)`；`workers` 降级为 INE 桶数，`bucket = b % workers`，每块只写一个桶 |
+| 2 | 元素偏移用**全局**块号 `b * k` | 第 2 个及以后的所有参数全部越界读写 | 显式 `boff[b]` / `blen[b]` 数组，把全局块号与参数内偏移解耦 |
+| 3 | 状态指针取 `self.state[p].get("v_opt")`，首步是 `None` | 对空指针调 `.data_ptr()` | 按块寻址 `v_opt[b]` / `v_raw[b]` / …，`self.state[p]` 不再参与 |
+| 4 | `cuda_recalib` 先清零 `S_group`，再用全零 partial 调 `ine_final` | 重校准自我覆盖：`S_group[g] = 0`、`rgroup[g] = sqrt(eps_w)` | 独立 `blapo_cuda_recalib_final`，直接算 `rgroup = sqrt(S_group/rcount + eps_w)` |
+| 5 | kernel 形参是 `float*` | bf16 参数被当 float 乱读 | 模板分派 `float` / `__nv_bfloat16` / `__half`，FP32 计算、按原生 dtype 写回，不支持的 dtype 直接报错 |
+| 6 | 权重衰减完全不在签名里 | 契约里的 `a_g` 因子根本不存在 | 每组 `a_g = exp(-lr·wd)` 或 `1-lr·wd`，钳到 [0,1]，经 `agg[ngroups]` 传入 |
+
+v2 另外修正：`use_trust_ratio` 真正实现（v1 静默忽略）；逐元素 valid 门控 `isfinite(g) & isfinite(w)`，无效位置不进统计且保留旧权重，与 Python 参考一致；归约同步从 16+ 次降到 4 次（四个统计量打包成一次 `block_sum4`，warp shuffle + 2 次 `__syncthreads`）；有限性扫描改成每块一个 CTA、线程铺到元素，不再是单线程串扫；`ptrs` 用 int64 设备张量直传，不再每步重建 227 万条 host 指针表；块尺寸对齐 `r4_blapo._block_count`（2D+ 用调和平均，而不是 `max(block_min, n)` 把大矩阵塌成一块）；`state_dict` 记录块签名，签名不匹配直接拒绝加载。
+
+**诚实的边界**：本机是 AMD ROCm，没有 `nvcc`。v2 是源码级正确性修复，对照 `docs/SHARED_NUMERICAL_CONTRACT.md` 交叉核对过，**不是编译并实测过的二进制**。NV 侧仍需 `build_blapo_cuda.py --ci-check`（sm_86/89/120）、对 `r4_blapo.py` 的数值 parity、Compute Sanitizer、Nsight Compute。详见 `docs/CUDA_BACKEND_STATUS.md`。
 
 ### 后端 / 平台
 
