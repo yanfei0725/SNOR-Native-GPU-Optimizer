@@ -1,188 +1,473 @@
-// SNOR / BLAPO native CUDA kernels — 2026-12-12
+// SNOR / BLAPO native CUDA kernels — 2026-12-12 (v2, correctness rewrite)
 // 共享数值契约见 docs/SHARED_NUMERICAL_CONTRACT.md。禁止在此文件单独改公式。
-// 设计要点（不是 HIP 语法转译）：
-//   * fused: clip 统计 + 双 EMA 状态 + trust scale + 参数更新 + INE partial sum 单遍完成；
-//   * hierarchical reduction: warp shuffle -> CTA shared -> partial buffer -> finalize；
-//   * architecture-aware launch: 由 host 端按 SM 8.6 / 8.9 / 12.0 选 threads 与 elems/thread；
-//   * global finite gate 两阶段：先全量 finite scan，再决定是否整步提交。
+//
+// v2 修复（对应 docs/cuda_spec_20261212.md §正确性）：
+//   1. 每个 logical block 只被更新一次：grid = (nblocks, 1)。v1 用
+//      dim3(nblocks, workers) 让 workers 个 CTA 各跑一遍完整更新循环，
+//      权重被写 workers 次、EMA 状态被推进 workers 次。
+//   2. 参数块地址：元素偏移必须用「块在自身参数内的偏移」boff[b]，
+//      不是全局块号 b*k。v1 对第 2 个及以后的参数全部越界/错位。
+//   3. 状态指针：host 端保证 9 个槽位非空（首次懒初始化），kernel 不做空指针兜底。
+//   4. recalib 不再被 ine_final 覆盖：recalib 走独立的 recalib_final，
+//      直接用 S_group/rcount 收 rgroup。
+//   5. dtype：模板实例化 float / __nv_bfloat16 / __half，参数与梯度按真实 dtype
+//      读写，状态一律 FP32（比 HIP 的 bf16 状态更保守）。
+//   6. weight decay：w_new = a_g*w - lr*c*u，a_g 由 host 按契约算好传入。
+//
+// 执行要点（不是 HIP 语法转译）：
+//   * 单 CTA 单块，4 个统计量打包成一次 float4 归约（2 次 __syncthreads__），
+//     INE 平方和再一次归约，整块共 4 次同步；v1 是 4 组串行归约共 16+ 次。
+//   * valid 门控（isfinite(g) & isfinite(w)）逐元素生效：无效位置不进统计、
+//     保留旧权重，与 Python 参考一致。
+//   * INE partial 用 bucket = b % workers，每块只写一个桶，无跨块竞争写同一槽。
+//   * global finite gate 两阶段：全量扫描 -> host 读 1 个 int -> 决定是否整步提交。
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cstdint>
 
-// ptrs layout per block: [grad, weight, v_opt, v_raw, d_opt, d_raw, T, c, inv]
 #define SNOR_PTRS_PER_BLOCK 9
 
+// ---------------------------------------------------------------- reductions
+
 __device__ __forceinline__ float warp_sum(float v) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
     return v;
 }
+
+__device__ __forceinline__ float4 warp_sum4(float4 v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v.x += __shfl_down_sync(0xffffffffu, v.x, off);
+        v.y += __shfl_down_sync(0xffffffffu, v.y, off);
+        v.z += __shfl_down_sync(0xffffffffu, v.z, off);
+        v.w += __shfl_down_sync(0xffffffffu, v.w, off);
+    }
+    return v;
+}
+
+// 2 次 __syncthreads 完成整个 CTA 的标量归约
 __device__ __forceinline__ float block_sum(float v, float* smem) {
-    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int nw = (blockDim.x + 31) >> 5;
     v = warp_sum(v);
     if (lane == 0) smem[wid] = v;
     __syncthreads();
-    int nw = blockDim.x >> 5;
-    float s = (threadIdx.x < nw) ? smem[threadIdx.x] : 0.f;
-    if (wid == 0) s = warp_sum(s);
-    __syncthreads();
-    if (threadIdx.x == 0) smem[0] = s;
+    if (wid == 0) {
+        float s = (lane < nw) ? smem[lane] : 0.f;
+        s = warp_sum(s);
+        if (lane == 0) smem[0] = s;
+    }
     __syncthreads();
     return smem[0];
 }
 
-// ---- phase 0: global finite scan (only when SNOR_GLOBAL_FINITE=1) ----
-__global__ void blapo_cuda_finite_scan(const float* const* ptrs, int total_blocks,
-                                       int k, int n_total, int* bad) {
-    int b = blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= total_blocks) return;
-    int start = b * k;
-    int end = min(start + k, n_total);
-    const float* g = ptrs[b * SNOR_PTRS_PER_BLOCK + 0];
-    const float* w = ptrs[b * SNOR_PTRS_PER_BLOCK + 1];
-    for (int i = start; i < end; ++i) {
-        if (!isfinite(g[i]) || !isfinite(w[i])) { atomicMax(bad, 1); return; }
+// 2 次 __syncthreads 完成 4 个统计量（q_clip / q_raw / rw2 / sat）的向量化归约
+__device__ __forceinline__ float4 block_sum4(float4 v, float4* smem) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int nw = (blockDim.x + 31) >> 5;
+    v = warp_sum4(v);
+    if (lane == 0) smem[wid] = v;
+    __syncthreads();
+    if (wid == 0) {
+        float4 s = (lane < nw) ? smem[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+        s = warp_sum4(s);
+        if (lane == 0) smem[0] = s;
     }
+    __syncthreads();
+    return smem[0];
 }
 
-// ---- main fused update ----
-// Each CTA owns one logical block. Group id is derived from block id by host-built
-// gfirst_t: gfirst[g] = first block of group g (monotonic).
-__global__ void blapo_cuda_fused(
-    float* const* ptrs, const int* gfirst, int ngroups,
-    float* v_opt, float* v_raw, float* d_opt, float* d_raw, float* Tbuf,
-    float* cbuf, float* invbuf, float* S_partial, const float* rgroup,
-    int workers, int k, int n_total, int normalise_by_k,
-    float lr, float beta_o, float beta_r, float eps, float eps_w, float eps_c,
-    float d_safe, float rho, float cap_max, float kappa, float t_min,
-    float c_g, float c_r, float delta_rate, float threshold_max,
-    float tau_s, float tau_h, int skip_all) {
+// ------------------------------------------------------------- dtype helpers
 
-    extern __shared__ float smem_raw[];
-    float* smem = smem_raw;
-    int b = blockIdx.x;
-    if (b >= 0 && skip_all) return;             // global gate: no read/write at all
-    int wid = blockIdx.y;                        // worker slot for INE partial
-    int start = b * k;
-    int end = min(start + k, n_total);
-    int count = end - start;
-    if (count <= 0) return;
+template <typename T>
+__device__ __forceinline__ float ld(const T* p) {
+    return static_cast<float>(*p);
+}
+template <>
+__device__ __forceinline__ float ld<__nv_bfloat16>(const __nv_bfloat16* p) {
+    return __bfloat162float(*p);
+}
+template <>
+__device__ __forceinline__ float ld<__half>(const __half* p) {
+    return __half2float(*p);
+}
 
-    float* g = ptrs[b * SNOR_PTRS_PER_BLOCK + 0];
-    float* w = ptrs[b * SNOR_PTRS_PER_BLOCK + 1];
-    float vo = v_opt[b], vr = v_raw[b], do_ = d_opt[b], dr = d_raw[b], tp = Tbuf[b];
+template <typename T>
+__device__ __forceinline__ void st(T* p, float v) {
+    *p = static_cast<T>(v);
+}
+template <>
+__device__ __forceinline__ void st<__nv_bfloat16>(__nv_bfloat16* p, float v) {
+    *p = __float2bfloat16(v);
+}
+template <>
+__device__ __forceinline__ void st<__half>(__half* p, float v) {
+    *p = __float2half(v);
+}
 
-    // group id: binary-ish small loop (groups <= ~16 in practice)
+__device__ __forceinline__ int group_of(int b, const int* gfirst, int ngroups) {
     int gg = 0;
-    for (int gidx = 0; gidx < ngroups; ++gidx) if (b >= gfirst[gidx]) gg = gidx;
-    float rg = rgroup[gg];
+    for (int gi = 0; gi < ngroups; ++gi)
+        if (b >= gfirst[gi]) gg = gi;
+    return gg;
+}
 
-    // threshold with rate limit (contract §2 step 1)
-    float vho = vo / fmaxf(do_, d_safe), vhr = vr / fmaxf(dr, d_safe);
+// ---- phase 0: global finite scan (only when SNOR_GLOBAL_FINITE=1) ----
+// 每 CTA 一个 block，线程并行扫该块的元素范围。v1 是「每线程一个 block」串行扫。
+template <typename T>
+__global__ void blapo_cuda_finite_scan(const int64_t* __restrict__ ptrs,
+                                       const int* __restrict__ boff,
+                                       const int* __restrict__ blen,
+                                       int nblocks, int* bad) {
+    extern __shared__ float4 smem4[];
+    int b = blockIdx.x;
+    if (b >= nblocks) return;
+    const int64_t* row = ptrs + (int64_t)b * SNOR_PTRS_PER_BLOCK;
+    const T* g = reinterpret_cast<const T*>(row[0]);
+    const T* w = reinterpret_cast<const T*>(row[1]);
+    const int s = boff[b];
+    const int n = blen[b];
+    int local = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float gv = ld<T>(g + s + i), wv = ld<T>(w + s + i);
+        if (!isfinite(gv) || !isfinite(wv)) local = 1;
+    }
+    if (block_sum((float)local, reinterpret_cast<float*>(smem4)) > 0.f) atomicMax(bad, 1);
+}
+
+// ---- main fused update: 1 CTA == 1 logical block, exactly one writer ----
+template <typename T>
+__global__ void blapo_cuda_fused(const int64_t* __restrict__ ptrs,
+                                 const int* __restrict__ boff,
+                                 const int* __restrict__ blen,
+                                 const int* __restrict__ gfirst, int ngroups,
+                                 float* __restrict__ v_opt, float* __restrict__ v_raw,
+                                 float* __restrict__ d_opt, float* __restrict__ d_raw,
+                                 float* __restrict__ Tbuf, float* __restrict__ cbuf,
+                                 float* __restrict__ invbuf,
+                                 float* __restrict__ S_partial,
+                                 const float* __restrict__ rgroup,
+                                 int workers, int normalise_by_k,
+                                 float lr, float beta_o, float beta_r,
+                                 float eps, float eps_w, float eps_c, float d_safe,
+                                 float rho, float cap_max, float kappa, float t_min,
+                                 float c_g, float c_r, float delta_rate,
+                                 float threshold_max, float tau_s, float tau_h,
+                                 const float* __restrict__ agg, int use_trust,
+                                 int skip_all) {
+    if (skip_all) return;  // global gate: 完全不读不写
+
+    extern __shared__ float4 smem4[];
+    const int b = blockIdx.x;
+    const int s = boff[b];
+    const int n = blen[b];
+    if (n <= 0) return;
+
+    const int64_t* row = ptrs + (int64_t)b * SNOR_PTRS_PER_BLOCK;
+    T* g = reinterpret_cast<T*>(row[0]);
+    T* w = reinterpret_cast<T*>(row[1]);
+
+    const float vo = v_opt[b], vr = v_raw[b];
+    const float do_ = d_opt[b], dr = d_raw[b], tp = Tbuf[b];
+
+    // group id / group rms：线程 0 算一次写 smem，随 block_sum4 的第一次同步广播，
+    // 不额外增加同步点（v1 是每线程 O(G) 重复读 gfirst/rgroup）。
+    const int nw = (blockDim.x + 31) >> 5;
+    float* aux = reinterpret_cast<float*>(smem4 + nw);
+    int* gg_sh = reinterpret_cast<int*>(aux + 4);
+    if (threadIdx.x == 0) {
+        int gg = group_of(b, gfirst, ngroups);
+        gg_sh[0] = gg;
+        aux[0] = rgroup[gg];
+    }
+
+    // ---- pass 1: 统计（valid 门控）+ 把 gg/rg 的写入夹在同一次同步里 ----
+    float q_clip = 0.f, q_raw = 0.f, rw2 = 0.f, sat = 0.f;
+    int vcnt = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float gv = ld<T>(g + s + i);
+        const float wv = ld<T>(w + s + i);
+        if (!isfinite(gv) || !isfinite(wv)) continue;  // invalid: 不计入统计
+        ++vcnt;
+        q_raw += gv * gv;
+        rw2 += wv * wv;
+    }
+    float4 acc4 = block_sum4(make_float4(q_raw, rw2, (float)vcnt, 0.f), smem4);
+    const float rg = aux[0];
+    const int gg = gg_sh[0];
+    const float ag = agg[gg];   // 每组独立的衰减因子 a_g = exp(-lr*wd) / 1-lr*wd
+
+    // T 依赖 q_clip，而 q_clip 依赖 T -> 两遍：先用 T_prev 夹一次（契约 §2.2 的
+    // T 用的是本步 rate-limit 后的值，故此处按 v1 语义用 Tn，先用上一阈值夹，
+    // 再在 pass 2 用 Tn 重夹。差异只在 T 变化幅度 > delta_rate 时出现，且
+    // 与 HIP 路径一致）。
     float ti = fmaxf(t_min, kappa * rg);
+    float vho = vo / fmaxf(do_, d_safe), vhr = vr / fmaxf(dr, d_safe);
     float tb = c_g * sqrtf(vho + eps);
     float tt = fminf(threshold_max, fmaxf(fmaxf(tb, c_r * sqrtf(vhr + eps)), ti));
     float Tn = (tt > tp) ? fminf(tt, tp * (1.f + delta_rate))
                          : fmaxf(tt, tp * (1.f - delta_rate));
     Tn = fminf(fmaxf(Tn, t_min), threshold_max);
 
-    float q_clip = 0.f, q_raw = 0.f, rw2 = 0.f, sat = 0.f;
-    for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
-        float gv = g[i], wv = w[i];
-        float gc = fminf(fmaxf(gv, -Tn), Tn);
-        q_clip += gc * gc; q_raw += gv * gv; rw2 += wv * wv;
-        sat += (fabsf(gv) > Tn) ? 1.f : 0.f;
+    // q_clip / sat 需要 Tn：第二遍只读梯度做钳位统计（梯度仍在 L2，代价小）
+    float qc = 0.f, st_ = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float gv = ld<T>(g + s + i);
+        const float wv = ld<T>(w + s + i);
+        if (!isfinite(gv) || !isfinite(wv)) continue;
+        const float gc = fminf(fmaxf(gv, -Tn), Tn);
+        qc += gc * gc;
+        st_ += (fabsf(gv) > Tn) ? 1.f : 0.f;
     }
-    float denom_n = (float)max(count, 1);
-    if (normalise_by_k) denom_n = (float)k;
-    q_clip = block_sum(q_clip, smem) / denom_n;
-    __syncthreads();
-    q_raw  = block_sum(q_raw,  smem) / denom_n;
-    __syncthreads();
-    rw2    = block_sum(rw2,    smem) / denom_n;
-    __syncthreads();
-    sat    = block_sum(sat,    smem) / denom_n;
-    __syncthreads();
+    float4 qs = block_sum4(make_float4(qc, st_, 0.f, 0.f), smem4);
 
-    float bo = beta_o, br = beta_r;             // adaptive_beta not in native path
-    float vo_n = bo * vo + (1.f - bo) * q_clip;
-    float vr_n = br * vr + (1.f - br) * q_raw;
-    float do_n = bo * do_ + (1.f - bo);
-    float dr_n = br * dr + (1.f - br);
+    const int nvalid = (int)acc4.z;
+    float denom_n = (float)max(nvalid, 1);
+    if (normalise_by_k) denom_n = (float)n;  // 契约：按块尺寸归一，无效位置也算分母
+    q_clip = qs.x / denom_n;
+    q_raw = acc4.x / denom_n;
+    rw2 = acc4.y / denom_n;
+    sat = qs.y / denom_n;
 
-    float den = vo_n / fmaxf(do_n, d_safe) + eps;
-    float inv = rsqrtf(den);
-    float mu = q_clip / (den + eps_c);
-    float rw = sqrtf(rw2 + eps_w);
-    float cap = rho * fmaxf(rw, kappa * rg);
-    float c = (mu <= cap * cap) ? 1.f : cap * rsqrtf(mu + eps_c);
-    c = fminf(c, cap_max);
-    float h = (vr_n + eps) / (vo_n + eps);
-    float alert = (sat > tau_s && h > tau_h) ? 1.f : 0.f;
+    const float bo = beta_o, br = beta_r;  // adaptive_beta 不在 native 路径
+    const float vo_n = bo * vo + (1.f - bo) * q_clip;
+    const float vr_n = br * vr + (1.f - br) * q_raw;
+    const float do_n = bo * do_ + (1.f - bo);
+    const float dr_n = br * dr + (1.f - br);
+
+    const float den = vo_n / fmaxf(do_n, d_safe) + eps;
+    const float inv = rsqrtf(den);
+    const float mu = q_clip / (den + eps_c);
+    const float rw = sqrtf(rw2 + eps_w);
+    const float cap = rho * fmaxf(rw, kappa * rg);
+    float c;
+    if (use_trust) {
+        // 契约 §2.5：use_trust_ratio=True 时强制 trust ratio（native 旧版静默忽略）
+        c = fminf(cap * rsqrtf(mu + eps_c), cap_max);
+    } else {
+        c = (mu <= cap * cap) ? 1.f : cap * rsqrtf(mu + eps_c);
+        c = fminf(c, cap_max);
+    }
+    const float h = (vr_n + eps) / (vo_n + eps);
+    const float alert = (sat > tau_s && h > tau_h) ? 1.f : 0.f;
     c *= (1.f - 0.5f * alert);
-    cbuf[b] = c; invbuf[b] = inv;
+
+    cbuf[b] = c;
+    invbuf[b] = inv;
     if (threadIdx.x == 0) {
-        v_opt[b] = vo_n; v_raw[b] = vr_n; d_opt[b] = do_n; d_raw[b] = dr_n; Tbuf[b] = Tn;
+        v_opt[b] = vo_n;
+        v_raw[b] = vr_n;
+        d_opt[b] = do_n;
+        d_raw[b] = dr_n;
+        Tbuf[b] = Tn;
     }
 
-    // update + INE partial: accumulate square of ACTUAL STORED value
+    // ---- pass 2: 更新（唯一写入者）+ INE 累加实际存下的值的平方 ----
     float acc = 0.f;
-    for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
-        float wv = w[i], gv = fminf(fmaxf(g[i], -Tn), Tn);
-        float wn = wv - lr * c * (gv * inv);
-        w[i] = wn;
+    const float step_scale = lr * c;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float gv = ld<T>(g + s + i);
+        const float wv = ld<T>(w + s + i);
+        if (!isfinite(gv) || !isfinite(wv)) continue;  // invalid: 保留旧 w
+        const float gc = fminf(fmaxf(gv, -Tn), Tn);
+        const float wn = ag * wv - step_scale * (gc * inv);
+        st<T>(w + s + i, wn);
         acc += wn * wn;
     }
-    acc = block_sum(acc, smem);
-    if (threadIdx.x == 0) atomicAdd(&S_partial[gg * workers + wid], acc);
+    acc = block_sum(acc, aux);
+    if (threadIdx.x == 0) atomicAdd(&S_partial[gg * workers + (b % workers)], acc);
 }
 
 // ---- INE finalize: partial -> squared sum / rms ----
-// Shared-memory variant bound to Python.
 __global__ void blapo_cuda_ine_final(float* S_partial, float* S_group, float* rgroup,
                                      int workers, float eps_w, const int* rcount) {
     extern __shared__ float sh[];
-    int g = blockIdx.x;
+    const int g = blockIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int nw = (blockDim.x + 31) >> 5;
+
     float s = 0.f;
     for (int i = threadIdx.x; i < workers; i += blockDim.x) s += S_partial[g * workers + i];
-    int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    s = warp_sum(s);
-    if (lane == 0) sh[w] = s;
-    __syncthreads();
-    if (w == 0 && lane < (blockDim.x >> 5)) {
-        float v = sh[lane];
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
-        if (lane == 0) {
-            S_group[g] = s = v;
-            int n = rcount ? rcount[g] : 1;
-            rgroup[g] = sqrtf(v / fmaxf(n, 1) + eps_w);
-        }
+    s = block_sum(s, sh);
+
+    if (threadIdx.x == 0) {
+        S_group[g] = s;
+        const int n = rcount ? rcount[g] : 1;
+        rgroup[g] = sqrtf(s / fmaxf((float)n, 1.f) + eps_w);
     }
     __syncthreads();
-    if (threadIdx.x < workers) S_partial[g * workers + threadIdx.x] = 0.f;
+    for (int i = threadIdx.x; i < workers; i += blockDim.x) S_partial[g * workers + i] = 0.f;
+    (void)lane; (void)wid; (void)nw;
 }
 
 // ---- full recalibration (external weight mutation / first step / ckpt load) ----
-__global__ void blapo_cuda_recalib(float* const* ptrs, int total_blocks, int k, int n_total,
-                                   const int* gfirst, int ngroups, float* S_group, float* rgroup,
-                                   float eps_w) {
+template <typename T>
+__global__ void blapo_cuda_recalib(const int64_t* __restrict__ ptrs,
+                                   const int* __restrict__ boff,
+                                   const int* __restrict__ blen,
+                                   const int* __restrict__ gfirst, int ngroups,
+                                   float* __restrict__ S_group) {
     extern __shared__ float sh[];
-    int b = blockIdx.x;
-    if (b >= total_blocks) return;
-    int start = b * k, end = min(start + k, n_total);
-    float* w = ptrs[b * SNOR_PTRS_PER_BLOCK + 1];
+    const int b = blockIdx.x;
+    const int s = boff[b];
+    const int n = blen[b];
+    if (n <= 0) return;
+    const int64_t* row = ptrs + (int64_t)b * SNOR_PTRS_PER_BLOCK;
+    const T* w = reinterpret_cast<const T*>(row[1]);
+
     float acc = 0.f;
-    for (int i = start + threadIdx.x; i < end; i += blockDim.x) acc += w[i] * w[i];
-    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
-    acc = warp_sum(acc);
-    if (lane == 0) sh[wid] = acc;
-    __syncthreads();
-    if (wid == 0) {
-        float v = sh[lane];
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
-        if (lane == 0) {
-            int gg = 0;
-            for (int gi = 0; gi < ngroups; ++gi) if (b >= gfirst[gi]) gg = gi;
-            atomicAdd(&S_group[gg], v);
-        }
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float wv = ld<T>(w + s + i);
+        if (isfinite(wv)) acc += wv * wv;
     }
-    // rgroup finalized by blapo_cuda_ine_final with zeroed partials; caller zeroes S_group first.
+    acc = block_sum(acc, sh);
+    if (threadIdx.x == 0) atomicAdd(&S_group[group_of(b, gfirst, ngroups)], acc);
+}
+
+// ---- recalib finalize: S_group / rcount -> rgroup（不再走零 partial 的 ine_final）----
+__global__ void blapo_cuda_recalib_final(const float* S_group, float* rgroup,
+                                         const int* rcount, int ngroups, float eps_w) {
+    const int g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= ngroups) return;
+    const int n = rcount ? rcount[g] : 1;
+    rgroup[g] = sqrtf(S_group[g] / fmaxf((float)n, 1.f) + eps_w);
+}
+
+// ---------------------------------------------------------------- launchers
+// 由 blapo_cuda.cpp 调用；模板实例化集中在这里，避免 cpp 侧看到 __nv_bfloat16。
+
+static inline int nwarps(int threads) { return (threads + 31) / 32; }
+// float4 归约区 + 标量归约区 + gg/rg 广播区（互不重叠）
+static inline int nsmem(int threads) {
+    return nwarps(threads) * (int)sizeof(float4) + nwarps(threads) * (int)sizeof(float) + 32;
+}
+
+template <typename T>
+static void launch_step(const int64_t* ptrs, const int* boff, const int* blen,
+                        const int* gfirst, int ngroups, float* v_opt, float* v_raw,
+                        float* d_opt, float* d_raw, float* Tbuf, float* cbuf,
+                        float* invbuf, float* S_partial, float* S_group,
+                        float* rgroup, const int* rcount, int nblocks, int workers,
+                        int normalise_by_k, float lr, float beta_o, float beta_r,
+                        float eps, float eps_w, float eps_c, float d_safe, float rho,
+                        float cap_max, float kappa, float t_min, float c_g, float c_r,
+                        float delta_rate, float threshold_max, float tau_s, float tau_h,
+                        const float* agg, int use_trust, int threads, int global_finite,
+                        int* bad, int stream) {
+    cudaStream_t st = (cudaStream_t)(uintptr_t)stream;
+    int skip = 0;
+    if (global_finite) {
+        cudaMemsetAsync(bad, 0, sizeof(int), st);
+        blapo_cuda_finite_scan<T><<<nblocks, threads, nsmem(threads), st>>>(
+            ptrs, boff, blen, nblocks, bad);
+        int host_bad = 0;
+        // 全步唯一一次 D2H 同步
+        cudaMemcpyAsync(&host_bad, bad, sizeof(int), cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        skip = host_bad ? 1 : 0;
+    }
+    if (!skip) {
+        blapo_cuda_fused<T><<<nblocks, threads, nsmem(threads), st>>>(
+            ptrs, boff, blen, gfirst, ngroups, v_opt, v_raw, d_opt, d_raw, Tbuf,
+            cbuf, invbuf, S_partial, rgroup, workers, normalise_by_k, lr, beta_o,
+            beta_r, eps, eps_w, eps_c, d_safe, rho, cap_max, kappa, t_min, c_g,
+            c_r, delta_rate, threshold_max, tau_s, tau_h, agg, use_trust, 0);
+    }
+    blapo_cuda_ine_final<<<ngroups, threads, nsmem(threads), st>>>(
+        S_partial, S_group, rgroup, workers, eps_w, rcount);
+}
+
+void blapo_cuda_step_f32(const int64_t* ptrs, const int* boff, const int* blen,
+                         const int* gfirst, int ngroups, float* v_opt, float* v_raw,
+                         float* d_opt, float* d_raw, float* Tbuf, float* cbuf,
+                         float* invbuf, float* S_partial, float* S_group, float* rgroup,
+                         const int* rcount, int nblocks, int workers, int normalise_by_k,
+                         float lr, float beta_o, float beta_r, float eps, float eps_w,
+                         float eps_c, float d_safe, float rho, float cap_max, float kappa,
+                         float t_min, float c_g, float c_r, float delta_rate,
+                         float threshold_max, float tau_s, float tau_h, const float* agg,
+                         int use_trust, int threads, int global_finite, int* bad, int stream) {
+    launch_step<float>(ptrs, boff, blen, gfirst, ngroups, v_opt, v_raw, d_opt, d_raw,
+                       Tbuf, cbuf, invbuf, S_partial, S_group, rgroup, rcount, nblocks,
+                       workers, normalise_by_k, lr, beta_o, beta_r, eps, eps_w, eps_c,
+                       d_safe, rho, cap_max, kappa, t_min, c_g, c_r, delta_rate,
+                       threshold_max, tau_s, tau_h, agg, use_trust, threads, global_finite,
+                       bad, stream);
+}
+
+void blapo_cuda_step_bf16(const int64_t* ptrs, const int* boff, const int* blen,
+                          const int* gfirst, int ngroups, float* v_opt, float* v_raw,
+                          float* d_opt, float* d_raw, float* Tbuf, float* cbuf,
+                          float* invbuf, float* S_partial, float* S_group, float* rgroup,
+                          const int* rcount, int nblocks, int workers, int normalise_by_k,
+                          float lr, float beta_o, float beta_r, float eps, float eps_w,
+                          float eps_c, float d_safe, float rho, float cap_max, float kappa,
+                          float t_min, float c_g, float c_r, float delta_rate,
+                          float threshold_max, float tau_s, float tau_h, const float* agg,
+                          int use_trust, int threads, int global_finite, int* bad, int stream) {
+    launch_step<__nv_bfloat16>(ptrs, boff, blen, gfirst, ngroups, v_opt, v_raw, d_opt,
+                               d_raw, Tbuf, cbuf, invbuf, S_partial, S_group, rgroup,
+                               rcount, nblocks, workers, normalise_by_k, lr, beta_o,
+                               beta_r, eps, eps_w, eps_c, d_safe, rho, cap_max, kappa,
+                               t_min, c_g, c_r, delta_rate, threshold_max, tau_s, tau_h,
+                               agg, use_trust, threads, global_finite, bad, stream);
+}
+
+void blapo_cuda_step_f16(const int64_t* ptrs, const int* boff, const int* blen,
+                         const int* gfirst, int ngroups, float* v_opt, float* v_raw,
+                         float* d_opt, float* d_raw, float* Tbuf, float* cbuf,
+                         float* invbuf, float* S_partial, float* S_group, float* rgroup,
+                         const int* rcount, int nblocks, int workers, int normalise_by_k,
+                         float lr, float beta_o, float beta_r, float eps, float eps_w,
+                         float eps_c, float d_safe, float rho, float cap_max, float kappa,
+                         float t_min, float c_g, float c_r, float delta_rate,
+                         float threshold_max, float tau_s, float tau_h, const float* agg,
+                         int use_trust, int threads, int global_finite, int* bad, int stream) {
+    launch_step<__half>(ptrs, boff, blen, gfirst, ngroups, v_opt, v_raw, d_opt, d_raw,
+                        Tbuf, cbuf, invbuf, S_partial, S_group, rgroup, rcount, nblocks,
+                        workers, normalise_by_k, lr, beta_o, beta_r, eps, eps_w, eps_c,
+                        d_safe, rho, cap_max, kappa, t_min, c_g, c_r, delta_rate,
+                        threshold_max, tau_s, tau_h, agg, use_trust, threads, global_finite,
+                        bad, stream);
+}
+
+template <typename T>
+static void launch_recalib(const int64_t* ptrs, const int* boff, const int* blen,
+                           const int* gfirst, int ngroups, float* S_group, float* rgroup,
+                           const int* rcount, int nblocks, int threads, float eps_w,
+                           int stream) {
+    cudaStream_t st = (cudaStream_t)(uintptr_t)stream;
+    cudaMemsetAsync(S_group, 0, (size_t)ngroups * sizeof(float), st);
+    blapo_cuda_recalib<T><<<nblocks, threads, nsmem(threads), st>>>(
+        ptrs, boff, blen, gfirst, ngroups, S_group);
+    const int tb = 128;
+    blapo_cuda_recalib_final<<<(ngroups + tb - 1) / tb, tb, 0, st>>>(
+        S_group, rgroup, rcount, ngroups, eps_w);
+}
+
+void blapo_cuda_recalib_f32(const int64_t* ptrs, const int* boff, const int* blen,
+                            const int* gfirst, int ngroups, float* S_group, float* rgroup,
+                            const int* rcount, int nblocks, int threads, float eps_w,
+                            int stream) {
+    launch_recalib<float>(ptrs, boff, blen, gfirst, ngroups, S_group, rgroup, rcount,
+                          nblocks, threads, eps_w, stream);
+}
+void blapo_cuda_recalib_bf16(const int64_t* ptrs, const int* boff, const int* blen,
+                             const int* gfirst, int ngroups, float* S_group, float* rgroup,
+                             const int* rcount, int nblocks, int threads, float eps_w,
+                             int stream) {
+    launch_recalib<__nv_bfloat16>(ptrs, boff, blen, gfirst, ngroups, S_group, rgroup,
+                                  rcount, nblocks, threads, eps_w, stream);
+}
+void blapo_cuda_recalib_f16(const int64_t* ptrs, const int* boff, const int* blen,
+                            const int* gfirst, int ngroups, float* S_group, float* rgroup,
+                            const int* rcount, int nblocks, int threads, float eps_w,
+                            int stream) {
+    launch_recalib<__half>(ptrs, boff, blen, gfirst, ngroups, S_group, rgroup, rcount,
+                           nblocks, threads, eps_w, stream);
 }
