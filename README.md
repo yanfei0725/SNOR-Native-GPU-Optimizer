@@ -104,6 +104,27 @@ Also in v2: `use_trust_ratio` is actually implemented (v1 silently ignored it); 
 
 **Honest boundary:** this machine is AMD ROCm and has no `nvcc`. v2 is a source-level correctness fix cross-checked against `docs/SHARED_NUMERICAL_CONTRACT.md`, **not a compiled-and-tested binary**. NV-side still needs `build_blapo_cuda.py --ci-check` (sm_86/89/120), numeric parity against `r4_blapo.py`, Compute Sanitizer, and Nsight Compute. See `docs/CUDA_BACKEND_STATUS.md`.
 
+### 2026-12-13 — correctness gates closed, and what is actually distinctive
+
+Three real defects were found by auditing the HIP kernel against the contract, and all three are fixed and verified on hardware:
+
+| Defect | What was wrong | Fix | Verification |
+|---|---|---|---|
+| **ε applied once, not twice** | HIP wrote `rsqrtf(fmaxf(denom,0))` = `1/√(v̂+ε)`; the contract defines `inv = rsqrt(denom+eps)` = `1/√(v̂+2ε)` since `denom` already carries one `eps`. The Python reference was right, the kernel was wrong — in 3 places. | `rsqrtf(fmaxf(denom + eps, 0.0f))` | fp32 **and** bf16 parity `max_abs = 0.000e+00` — the fix is self-proving |
+| **native state not serializable** | The native plan holds `v_opt/T/coef/d_opt/d_raw/...` outside `Optimizer.state`, so `state_dict()` silently dropped all optimizer state. Double-buffered `d_opt_next/d_raw_next` made it worse: they swap every step, so a restore would pull zeros into `d_opt` on the first step. | `BLAPO.state_dict()` appends a `"_native"` entry; `load_state_dict()` validates block signature `(n,k,gid)`, `diag_on` and per-tensor shape, raising on mismatch | 5-step round-trip trajectory `max_abs = 0.00e+00`, all state tensors bit-identical |
+| **`use_trust_ratio` silently ignored** | Python had a forced-trust-ratio branch; the native kernel did not, and did not exclude the flag either — so turning it on produced no error and no effect. | `_eager_init_native` raises `RuntimeError` naming the offending groups | explicit rejection test passes; the CUDA v2 backend implements the branch for real |
+
+Two algebraic rearrangements were also landed behind compile-time switches (`SNOR_FUSED_LAMBDA`, `SNOR_SQRT_THRESHOLD`): folding `λ = η·c·inv` out of the inner loop (`max_rel 1.18e-07`, rounding level) and moving the threshold comparison into the squared domain (`max_rel 0.000e+00`, bit-identical). **Measured speed: none.** Old DLL `0.02114 s` vs new `0.02118 s` on a 20-step median — `+0.19%`, i.e. below the run-to-run noise (0.523% / 1.439%). They are kept for code simplification and exactness of the threshold, **not** as a performance claim.
+
+**What is genuinely distinctive** (stated without inflation):
+
+- **The optimizer's math is native C++**, not a Python loop over tensors. The HIP kernel is compiled from `snor/native/blapo_ffi.cpp` by hipcc; Python builds a static descriptor once and issues **one FFI call per step**. `torch.optim.Adafactor` by contrast does 5–6 GPU→CPU `.item()` syncs *per parameter*, which is what makes it 2.3 s/step on the same model.
+- **Incremental Norm Engine (INE)**: group RMS is never recomputed by scanning the weights. The update kernel accumulates `w_new²` *after dtype rounding* while writing weights, and a bounded two-level reduction hands the exact `S_g` to the next step. This deletes the single dominant kernel (253 of 291 ms on URSA). No mainstream optimizer does this.
+- **Block-local adaptivity**: the clip threshold `T`, trust radius `delta_cap` and clip scale `c` are per-block, not per-tensor or global scalars — each block carries its own statistics (`v_opt` from clipped grads, `v_raw` from raw grads, both in one pass), while bias correction is shared losslessly within a group because `beta` is identical there.
+- **Compact state**: AoSoA `v_opt/v_raw/T` at 12 B/block, BF16 for low-sensitivity telemetry, FP32 for the numeric core. No full-size FP32 temporaries exist at any point — verified by GCN ISA audit (`private_segment_fixed_size=0`, no scratch spill).
+
+**NVIDIA status, stated plainly:** the language-level port exists — `snor/native/blapo_cuda.{cu,cpp}` + `snor/cuda_backend.py` carry the same C++ formulation with three launch profiles (SM 8.6 / 8.9 / 12.0), templated `float`/`__nv_bfloat16`/`__half` dispatch, and native state in `state_dict`. **It has not been compiled or measured on real NVIDIA hardware.** This machine is AMD ROCm with no `nvcc`. So: *adapted for NVIDIA, not yet validated on NVIDIA.*
+
 ### Backend / platform
 
 - Windows ROCm: prebuilt `snor/native/*.dll`, raw HIP + ctypes FFI (no pybind).
@@ -118,6 +139,8 @@ Also in v2: `use_trust_ratio` is actually implemented (v1 silently ignored it); 
 - `snor/tests/test_ine_parity.py` — v5 INE exactness: 20-step `S_g` vs full rescan across fp32/bf16/fp16, NaN/Inf skip, grad=None, external-edit recalib. Result in `data/ine_parity_rounded.log`.
 - `snor/tests/ab_wan22_5b_teacher_20261212.py` — 5B teacher real fwd+bwd A/B, 24 steps double order (`--probe` for a one-step memory check). Results in `data/ab_wan22_5b_teacher_20261212.{json,log}` and `figures/fig10_wan22_5b_teacher.svg`.
 - `data/*.json` — raw A/B reports (including `ab_ine_fullwidth_20261212.json`, `ab_ursa_ine_20261212.json` and `ab_wan22_5b_teacher_20261212.json`).
+- `snor/tests/test_state_trust_20261213.py` — the two engineering gates: T1 `use_trust_ratio` explicit rejection, T2 `state_dict` round-trip (trajectory + every state tensor), T3 mismatched-signature rejection. Result: `RESULT: PASS (all)`, `max_abs=0.00e+00`.
+- `snor/tests/ab_p0p1_dll_20261213.py` — old-vs-new DLL timing A/B for the P0/P1 change set. Result: `+0.19%`, below noise (no speed gain, reported as such). Data in `data/ab_p0p1_dll_20261213_{old,new}.json`.
 
 ### Honest limitations
 
@@ -129,6 +152,8 @@ Also in v2: `use_trust_ratio` is actually implemented (v1 silently ignored it); 
 - **Global finite gate (spec §7)** is implemented but **default OFF**: `SNOR_GLOBAL_FINITE=1` enables device-global all-or-nothing `F_t` (no GPU->CPU sync, `snor_blapo_finite_or()` cross-rank hook). Measured cost +2497% (~26x) on URSA — the extra finite scan reintroduces the full-weight pass INE removed. Default stays per-block skip; enable only when strict semantics outweigh speed.
 - v6 low-LDS BLAPO-S is default ON (`SNOR_S_LOWLDS=0` rolls back): ISA LDS 37.9 KB -> 5.1 KB, URSA step -41.9%. Tiled init default ON (`SNOR_TILED_INIT=0` rolls back): init -78.4%.
 - BF16 master weights are intentionally not enabled.
+- The two algebraic rearrangements (`SNOR_FUSED_LAMBDA`, `SNOR_SQRT_THRESHOLD`) are **not** a speedup: measured `+0.19%` against a 0.5–1.4% noise floor. Reported here as a null result on purpose.
+- Backward pass is 70.5% of a nextgen step (1900 ms of 2696 ms); forward-side work is already saturated. Further gains must come from the backward graph, not the optimizer.
 
 ---
 
@@ -230,6 +255,27 @@ v2 另外修正：`use_trust_ratio` 真正实现（v1 静默忽略）；逐元�
 
 **诚实的边界**：本机是 AMD ROCm，没有 `nvcc`。v2 是源码级正确性修复，对照 `docs/SHARED_NUMERICAL_CONTRACT.md` 交叉核对过，**不是编译并实测过的二进制**。NV 侧仍需 `build_blapo_cuda.py --ci-check`（sm_86/89/120）、对 `r4_blapo.py` 的数值 parity、Compute Sanitizer、Nsight Compute。详见 `docs/CUDA_BACKEND_STATUS.md`。
 
+### 2026-12-13 —— 正确性门槛补齐，以及真正独有在哪
+
+拿契约逐行审 HIP kernel，查出三个真缺陷，全部已修并在真机验证：
+
+| 缺陷 | 错在哪 | 修法 | 验证 |
+|---|---|---|---|
+| **ε 只加了一次，不是两次** | HIP 写 `rsqrtf(fmaxf(denom,0))` = `1/√(v̂+ε)`；契约定义 `inv = rsqrt(denom+eps)` = `1/√(v̂+2ε)`（`denom` 里已含一次 `eps`）。**Python 参考是对的，kernel 是错的**，共 3 处。 | `rsqrtf(fmaxf(denom + eps, 0.0f))` | fp32 **与** bf16 parity 均为 `max_abs = 0.000e+00`——修对了本身即证明 |
+| **native 状态无法序列化** | native plan 把 `v_opt/T/coef/d_opt/d_raw/...` 存在 `Optimizer.state` 之外，`state_dict()` 把它们全静默丢掉。双缓冲 `d_opt_next/d_raw_next` 更糟：每步交换，漏存则恢复后首次 step 会把零值换进 `d_opt`。 | `BLAPO.state_dict()` 追加 `"_native"` 键；`load_state_dict()` 先校验块签名 `(n,k,gid)`、`diag_on`、逐张量 shape，不符即 raise | 5 步 round-trip 轨迹 `max_abs = 0.00e+00`，状态张量逐位一致 |
+| **`use_trust_ratio` 被静默忽略** | Python 有强制 trust-ratio 分支，native kernel 没有，也没把它列进排除项——**打开既不报错也不生效**。 | `_eager_init_native` 检测到即 `raise RuntimeError` 并点名分组 | 显式拒绝测试通过；CUDA v2 后端是真实现 |
+
+另落地两项代数等价改写，走编译期开关（`SNOR_FUSED_LAMBDA`、`SNOR_SQRT_THRESHOLD`）：把 `λ = η·c·inv` 提出内层循环（`max_rel 1.18e-07`，舍入级），把阈值比较搬到平方域（`max_rel 0.000e+00`，逐位相同）。**实测速度：没有收益。** 旧 DLL `0.02114 s` vs 新 DLL `0.02118 s`（20 步中位）——`+0.19%`，低于自身噪声（0.523% / 1.439%）。保留理由只有代码简化和阈值零误差，**不作为性能成果宣称**。
+
+**真正独有的地方**（不夸大地说）：
+
+- **优化器数学是原生 C++，不是 Python 张量循环**。HIP kernel 由 hipcc 从 `snor/native/blapo_ffi.cpp` 编译；Python 只构建一次静态 descriptor，**每步发一次 FFI 调用**。对照之下 `torch.optim.Adafactor` 是**每参数** 5–6 次 GPU→CPU `.item()` 同步，这才是它在同一模型上 2.3 s/step 的真凶。
+- **增量范数引擎（INE）**：group RMS 从不靠扫描全部权重重算。更新 kernel 在写回权重时（**按 dtype 舍入之后**）累加 `w_new²`，再由有界两级归约把精确的 `S_g` 交给下一步。这删掉了单步的主导 kernel（URSA 291 ms 中的 253 ms）。主流优化器里没有这个做法。
+- **块级自适应**：裁剪阈值 `T`、trust radius `delta_cap`、clip scale `c` 都是**按 block** 而非按张量或全局标量——每块自带统计量（`v_opt` 来自裁剪后梯度、`v_raw` 来自原始梯度，一遍算出），而偏差修正在组内共享（无损，因为同组 `beta` 相同）。
+- **紧凑状态**：AoSoA `v_opt/v_raw/T` 每 block 12 B，低敏感遥测用 BF16，数值核心用 FP32。全程不存在全尺寸 FP32 临时张量——GCN ISA 审计验证（`private_segment_fixed_size=0`，无 scratch spill）。
+
+**NVIDIA 现状，直说**：语言层面的适配已经做了——`snor/native/blapo_cuda.{cu,cpp}` + `snor/cuda_backend.py` 用的是同一套 C++ 公式，带三档 launch profile（SM 8.6 / 8.9 / 12.0）、`float`/`__nv_bfloat16`/`__half` 模板分派、native 状态进 `state_dict`。**但它没有在真实 NVIDIA 硬件上编译过、也没有实测过。** 本机是 AMD ROCm，没有 `nvcc`。所以准确说法是：*已适配 NV，尚未在 NV 上验证。*
+
 ### 后端 / 平台
 
 - Windows ROCm：预编译 `snor/native/*.dll`，原生 HIP + ctypes FFI（不用 pybind）。
@@ -244,6 +290,8 @@ v2 另外修正：`use_trust_ratio` 真正实现（v1 静默忽略）；逐元�
 - `snor/tests/test_ine_parity.py` —— v5 INE 精确性：fp32/bf16/fp16 下 20 步 `S_g` 对比全量重扫、NaN/Inf 跳过、grad=None、外部改动后重新校准。结果见 `data/ine_parity_rounded.log`。
 - `snor/tests/ab_wan22_5b_teacher_20261212.py` —— 5B 教师真实 fwd+bwd A/B，24 步双序（`--probe` 做单步显存探测）。结果见 `data/ab_wan22_5b_teacher_20261212.{json,log}` 与 `figures/fig10_wan22_5b_teacher.svg`。
 - `data/*.json` —— 原始 A/B 报告（含 `ab_ine_fullwidth_20261212.json`、`ab_ursa_ine_20261212.json` 与 `ab_wan22_5b_teacher_20261212.json`）。
+- `snor/tests/test_state_trust_20261213.py` —— 两条工程门槛：T1 `use_trust_ratio` 显式拒绝、T2 `state_dict` round-trip（轨迹 + 每个状态张量）、T3 签名不符拒绝。结果 `RESULT: PASS (all)`、`max_abs=0.00e+00`。
+- `snor/tests/ab_p0p1_dll_20261213.py` —— P0/P1 改动集的新旧 DLL 计时 A/B。结果 `+0.19%`，低于噪声（无提速，按无提速报）。数据见 `data/ab_p0p1_dll_20261213_{old,new}.json`。
 
 ### 诚实的局限
 
@@ -255,3 +303,5 @@ v2 另外修正：`use_trust_ratio` 真正实现（v1 静默忽略）；逐元�
 - **全局 finite gate（规格 §7）** 已实现但**默认关闭**：`SNOR_GLOBAL_FINITE=1` 启用设备级 all-or-nothing `F_t`（无 GPU→CPU 同步，`snor_blapo_finite_or()` 跨 rank hook）。实测代价 +2497%（约 26×）于 URSA——额外的有限性扫描重新引入了 INE 删掉的全权重遍历。默认保持 per-block 跳过；仅在严格语义重于速度时开启。
 - v6 低 LDS BLAPO-S 默认开（`SNOR_S_LOWLDS=0` 回滚）：ISA LDS 37.9 KB → 5.1 KB，URSA 步时 -41.9%。Tiled 初始化默认开（`SNOR_TILED_INIT=0` 回滚）：init -78.4%。
 - BF16 主权重有意不启用。
+- 两项代数等价改写（`SNOR_FUSED_LAMBDA`、`SNOR_SQRT_THRESHOLD`）**不是提速**：实测 `+0.19%`，而噪声底 0.5–1.4%。此处按空结果如实记录。
+- backward 占 nextgen 单步的 70.5%（2696 ms 中的 1900 ms），forward 侧已经榨干。后续收益必须从 backward 图里找，不在优化器。

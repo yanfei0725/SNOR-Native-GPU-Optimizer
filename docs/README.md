@@ -32,9 +32,24 @@ opt = SNORAdafactor(model.parameters(), lr=1e-4, beta2_decay=-0.8,
 | **L1** | 标准 PyTorch 单 GPU 模型，直接替换 Adafactor | ✅ 已实现 | `tests/test_level1_dropin.py`：普通 nn.Module 上 loss 轨迹与 Adafactor 一致 |
 | **L2** | 多参数组 / 混合精度 / 动态参数集 / LR Scheduler | ✅ 已实现 | param_groups 每步收集；fp32/bf16/fp16；参数集变化触发 plan 重建；`_hyper_sig()` 让 lr/wd 变化触发重建 |
 | **L3** | DDP / FSDP 分布式训练 | ⚪ 设计预留 | 当前单卡路径可用；DDP 下各 rank 独立优化本地 shard 可行但未实测；FSDP flatten/shard 参数需专门适配，**未实现** |
-| **L4** | HIP / CUDA 后端，算法与硬件解耦 | ⚠️ HIP 已实现 / CUDA 未实现 | 算法层（Python）与后端（native/）已分层；HIP DLL 可用；CUDA kernel 需另写，**未实现** |
+| **L4** | HIP / CUDA 后端，算法与硬件解耦 | ⚠️ HIP 已实测 / CUDA 已适配未实测 | 算法层（Python）与后端（native/）已分层；HIP DLL 可用并真机验证。CUDA 侧 `blapo_cuda.{cu,cpp}` + `cuda_backend.py` 源码完成（v2 修 6 个正确性 bug），但**本机无 nvcc / NV GPU，从未编译或运行**——见 `CUDA_BACKEND_STATUS.md` |
 
 标记说明：✅ 实测通过；⚠️ 部分实现；⚪ 仅设计/接口预留，**不代表已实现**。
+
+## 文档索引
+
+| 文件 | 内容 |
+|---|---|
+| `SHARED_NUMERICAL_CONTRACT.md` | **唯一真值源**：公式、状态布局、容差、等价重排开关、未实现项 |
+| `CUDA_BACKEND_STATUS.md` | CUDA 侧交付状态与到 NV 机器后的验收顺序 |
+| `INCREMENTAL_NORM_ENGINE.md` | v5 INE 原理与实测 |
+| `ADAPTIVE_EXECUTION.md` | 小/碎片 workload 的路径选择（v4 逻辑，v5 已被 INE 取代） |
+| `BENCHMARKS.md` | A/B 数据汇总 |
+| `CONVERGENCE_PROTOCOL.md` | 收敛证据口径（单步 loss 差不作证据） |
+| `DISTRIBUTED_DESIGN.md` | DDP/FSDP 设计预留（未实现） |
+| `OPTIMIZER_STATE_RESEARCH.md` | 状态压缩研究记录 |
+| `SNOR_R4_IMPLEMENTATION_SPEC.md` | BLAPO 实现规格 |
+| `cuda_spec_20261212.md` | 用户 docx 原规格的清洗落盘（未删改） |
 
 ## 目录
 

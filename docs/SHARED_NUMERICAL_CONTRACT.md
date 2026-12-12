@@ -61,12 +61,18 @@ Block 尺寸：2D `k = max(block_min, ceil(ratio*(m*r)/(m+r)))`；1D `k = max(bl
    `m_u = q_clip/(denom+eps_c)`, `rw = sqrt(rw2+eps_w)`
    `delta_cap = rho*max(rw, kappa*r_g)`
    `c = where(m_u <= delta_cap^2, 1, delta_cap*rsqrt(m_u+eps_c))`，clamp 上限 cap_max
-   `use_trust_ratio=True` 时强制 `c = clamp(delta_cap*rsqrt(m_u+eps_c), max=cap_max)`（**native 未实现，静默忽略——已知分歧，CUDA 必须显式支持或显式拒绝**）
+   `use_trust_ratio=True` 时强制 `c = clamp(delta_cap*rsqrt(m_u+eps_c), max=cap_max)`
+   （**2026-12-13 更新**：HIP native 不再静默忽略——`_eager_init_native` 检测到任一参数组
+   `use_trust_ratio=True` 即 `raise RuntimeError`，要求 `SNOR_R4_NATIVE=0` 或显式关闭该组。
+   CUDA v2 后端已真正实现该分支。**禁止再出现"静默忽略"**。）
    `h=(v_raw+eps)/(v_opt+eps)`, `alert = 1{sat>tau_s and h>tau_h}`
    `c *= alpha*(1-0.5*alert)`
 
 6. 权重更新：
    `inv = rsqrt(denom+eps)`, `u = g_c*inv[idx]`
+   （**2026-12-13 修正**：HIP kernel 原写 `rsqrtf(denom)`，即 `1/√(v̂+ε)`，与本节 `1/√(v̂+2ε)`
+   不一致（`denom` 本身已含一次 `eps`）。已统一为 `rsqrtf(fmaxf(denom + eps, 0.0f))`，
+   与本文件一致；修后 fp32/bf16 parity 均为 `max_abs=0.000e+00`。CUDA v2 同步按此式。）
    `smooth_bound` 候选：`u /= sqrt(1+(u/(smooth_k*sqrt(m_u)+eps))^2)`
    `w_new = a_g*w - lr*c[idx]*u`；invalid 位置保留旧 w。
 
@@ -90,7 +96,7 @@ FP32 arena（单连续 tensor，256 元素对齐，切片视图):
 BF16 arena: `v_raw[NB]`, `diag[2NB]`（diag_on 时；`diag[b]=update_rms`, `diag[NB+b]=raw_energy`；否则 diag 别名 v_raw）。
 其他 device 张量：`ptrs_t int64[NB*6]`, `idxs_t int32[count*6]`, `gfirst_t/group_cta_t/counter_t int32[G]`, `tile_desc_t int32[tiles*4]`, `_zero_grad_buf fp32[max_n]`, `floats_t fp32[1]`（unused）。
 
-**已知缺口**：`BLAPO/NativeBlapoPlan` 没有覆写 `state_dict/load_state_dict`，native 状态在 plan 内而非 `Optimizer.state`，所以不进 optimizer state_dict。Python 参考路径把 v_opt/v_raw/d_opt/d_raw/T/update_rms/raw_energy/flags（均 fp32, shape(nblocks,)）写进 `self.state[p]`，可随默认 state_dict 序列化，但两路径布局不兼容。CUDA 后端必须补上可序列化状态。
+**状态序列化（2026-12-13 补齐）**：`BLAPO.state_dict()` 现覆写为在原结果上追加 `"_native"` 键，内容由 `NativeBlapoPlan.native_state_dict()` 生成——`v_opt / bf16_arena / T / coef / d_opt / d_raw / d_opt_next / d_raw_next / S_group / rcount / rgroup / S_partial / hyper / diag_on / applied_steps` 全部拷到 CPU。`load_state_dict()` 弹出该键交给 `load_native_state()`，**先校验块签名 `(n,k,gid)` 三元组列表、`diag_on` 与逐张量 shape，任何不符直接 raise**（不做静默部分恢复）。双缓冲 `d_opt_next/d_raw_next` 必须一并序列化——它们每步交换，漏存则恢复后首次 step 会把零值换进 `d_opt`。验收：`snor/tests/test_state_trust_20261213.py` 的 T2，5 步 round-trip 轨迹 `max_abs=0.00e+00`，状态张量逐位一致。
 
 ## 5. dispatch 与 launch（HIP 现状）
 
@@ -107,8 +113,22 @@ launch：`blapo_grid(work)=min(workers|512, work)>=1`；绝大多数 256 线程/
 
 ## 7. 不可臆造的未实现项
 
-CUDA kernel 未实现（`load_backend` 明确抛错，`backend_status.cuda_kernel="not_implemented"`）。
-`use_trust_ratio` 在 Python 有分支但 native kernel 未实现且未列入 native 排除项 -> native 静默忽略（真实分歧）。
+CUDA kernel 源码已实现（v2 正确性重写），但**从未编译、从未运行**——本机无 nvcc/NV GPU，`load_backend` 在 NV 环境外仍抛错。
+`use_trust_ratio`：Python 有分支；**HIP native 现已显式拒绝**（`raise RuntimeError`，不再静默忽略）；CUDA v2 已真正实现。
 DDP/FSDP 全集成仅 design_only；global finite 的 DDP hook 测试未验证真实跳过语义。
 dynamic grid/worker 调优、tile-native、RDNA3 ISA 调优均 deferred。
 `build_snor_native.py`/`_win.py` 编译的是 `snor_adafactor_native`（来自 `snor_adafactor_kernels.cu`），不是 BLAPO；BLAPO DLL 由 `build_blapo_ffi_win.bat` 用 hipcc `--offload-arch=gfx1100` 直接构建。
+
+## 8. 等价重排（编译期开关，不改变公式定义）
+
+两项代数等价改写，默认开启，实测**无性能收益**，保留原因仅为代码简化与阈值零误差：
+
+| 开关 | 默认 | 改写内容 | 实测误差 | 实测速度 |
+|---|---|---|---|---|
+| `SNOR_FUSED_LAMBDA` | 1 | `u = g_c·inv` 后再 `w -= lr·c·u` 合并为循环外 `step_scale = lr·c·inv`，循环内 `fmaf(-step_scale, gc, wv·ag)` | max_rel **1.18e-07**（舍入级） | 无收益 |
+| `SNOR_SQRT_THRESHOLD` | 1 | 阈值比较 `T = max(c_g·√v̂_o, c_r·√v̂_r, T_init)` 搬到平方域 `T² = max(c_g²·v̂_o, c_r²·v̂_r, T_init²)`，省三次 `sqrtf` | max_rel **0.000e+00**（逐位相同） | 无收益 |
+
+A/B 口径：同一 DLL 构建、同 shape `(1024,)/(64,512)/(256,128)`、同 seed、20 步中位。
+old `0.02114 s`（噪声 0.523%）vs new `0.02118 s`（噪声 1.439%），差 **+0.19%，低于噪声**。
+数据：`data/ab_p0p1_dll_20261213_{old,new}.json`；脚本：`snor/tests/ab_p0p1_dll_20261213.py`。
+**不得把这两项当作优化成果宣称。**

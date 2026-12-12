@@ -182,6 +182,16 @@ class BLAPO(Optimizer):
         """Pre-build plan + load DLL at construction time (cold-start off step)."""
         if not self._native_eligible():
             return
+        # 契约分歧必须显式拒绝，不允许静默忽略（SHARED_NUMERICAL_CONTRACT.md §4）：
+        # Python 参考在 use_trust_ratio=True 时强制 c = clamp(dcap*rsqrt(m_u+eps_c))，
+        # native kernel 没有这个分支。静默走 native 会让调用方以为参数生效了。
+        _tr = [g.get("group_name", i) for i, g in enumerate(self.param_groups)
+               if bool(g.get("use_trust_ratio", False))]
+        if _tr:
+            raise RuntimeError(
+                f"[blapo-native] use_trust_ratio=True 在 native kernel 中未实现"
+                f"（分组 {_tr}）。请设 SNOR_R4_NATIVE=0 走 Python 参考实现，"
+                f"或显式关闭 use_trust_ratio。禁止静默忽略。")
         try:
             from .blapo_native import NativeBlapoPlan, _get_ext
         except ImportError:
@@ -464,6 +474,24 @@ class BLAPO(Optimizer):
                 self.applied_steps += 1
             self.n_skipped += int(invalid_count.to("cpu").item())
         return loss
+
+    def state_dict(self):
+        """PyTorch 状态 + native 侧状态（EMA / 阈值 / INE 范数 / 系数）。
+
+        契约此前记录 native 状态不进 state_dict，续训会静默丢状态。这里补齐，
+        并用块布局签名 + 形状校验防止错位加载。
+        """
+        sd = super().state_dict()
+        sd["_native"] = (self._native_plan.native_state_dict()
+                         if self._native_plan is not None else {})
+        return sd
+
+    def load_state_dict(self, state_dict):
+        sd = dict(state_dict)
+        nat = sd.pop("_native", None)
+        super().load_state_dict(sd)
+        if nat and self._native_plan is not None:
+            self._native_plan.load_native_state(nat)
 
     def _default_device(self):
         for g in self.param_groups:

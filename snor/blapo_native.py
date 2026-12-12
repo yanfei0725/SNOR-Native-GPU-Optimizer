@@ -461,6 +461,69 @@ class NativeBlapoPlan:
                          self.count, self.G)
         self._ine_ready = True
 
+    # ---------------------------------------------------------------- 状态序列化
+    def signature(self) -> list:
+        """块布局签名：加载时必须完全一致，否则状态会错位到别的参数上。"""
+        return [(int(e["n"]), int(e["k"]), int(e["gid"])) for e in self.entries]
+
+    def native_state_dict(self) -> dict:
+        """把 native 侧状态导出为 CPU 张量（可进 torch.save / ckpt）。
+
+        契约此前记录"native 状态在 NativeBlapoPlan 内部、不进 state_dict"，
+        导致续训/迁移会静默丢失 EMA 与 INE 范数。这里补齐。
+        """
+        def c(t):
+            return t.detach().to("cpu").clone()
+        return dict(
+            signature=self.signature(),
+            v_opt=c(self.v_opt),
+            bf16_arena=c(self._bf16_arena),
+            T=c(self.T),
+            coef=c(self.coef),
+            d_opt=c(self.d_opt),
+            d_raw=c(self.d_raw),
+            d_opt_next=c(self.d_opt_next),
+            d_raw_next=c(self.d_raw_next),
+            S_group=c(self.S_group),
+            rcount=c(self.rcount),
+            rgroup=c(self.rgroup),
+            S_partial=c(self.S_partial),
+            hyper=c(self.hyper),
+            diag_on=bool(self.diag_on),
+            applied_steps=int(getattr(self.opt, "applied_steps", 0)),
+        )
+
+    def load_native_state(self, sd: dict) -> None:
+        """恢复 native 状态；签名/形状不符直接报错，绝不静默错位。"""
+        sig = sd.get("signature")
+        if sig is not None and list(sig) != self.signature():
+            raise RuntimeError(
+                "[blapo-native] 状态签名不匹配：ckpt 的块布局与当前参数不同。"
+                f"ckpt={list(sig)[:4]}... current={self.signature()[:4]}... "
+                "拒绝加载（静默错位会让训练从错误状态继续）。")
+        if bool(sd.get("diag_on", False)) != bool(self.diag_on):
+            raise RuntimeError(
+                f"[blapo-native] diag_on 不一致：ckpt={sd.get('diag_on')} "
+                f"current={self.diag_on}。请用同一 BLAPO_DIAG 设置恢复。")
+        with torch.no_grad():
+            for key, buf in (("v_opt", self.v_opt), ("bf16_arena", self._bf16_arena),
+                             ("T", self.T), ("coef", self.coef),
+                             ("d_opt", self.d_opt), ("d_raw", self.d_raw),
+                             ("d_opt_next", self.d_opt_next),
+                             ("d_raw_next", self.d_raw_next),
+                             ("S_group", self.S_group), ("rcount", self.rcount),
+                             ("rgroup", self.rgroup), ("S_partial", self.S_partial),
+                             ("hyper", self.hyper)):
+                src = sd.get(key)
+                if src is None:
+                    continue
+                if tuple(src.shape) != tuple(buf.shape):
+                    raise RuntimeError(
+                        f"[blapo-native] {key} 形状不符：ckpt={tuple(src.shape)} "
+                        f"current={tuple(buf.shape)}")
+                buf.copy_(src.to(device=buf.device, dtype=buf.dtype))
+        self.opt.applied_steps = int(sd.get("applied_steps", self.opt.applied_steps))
+
     def step(self, ext):
         grads = []
         for e in self.entries:

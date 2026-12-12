@@ -17,6 +17,18 @@
 typedef unsigned long long u64;
 #define BLAPO_API extern "C" __attribute__((dllexport))
 
+// ---- 2026-12-13 等价重排开关（置 0 重编译即回滚到原写法，用于 A/B）----
+// SNOR_SQRT_THRESHOLD: 阈值在平方域比较，两次 sqrt + 两次 max -> 一次 sqrt。
+//   数学等价；float32 实测与直接写法逐位相同（max_rel = 0.000e+00）。
+// SNOR_FUSED_LAMBDA: 把逐元素的 gc*inv 合并进标量 λ = lr*c*inv，
+//   每元素省一次乘法。数学等价；float32 max_rel = 1.18e-07（舍入级）。
+#ifndef SNOR_SQRT_THRESHOLD
+#define SNOR_SQRT_THRESHOLD 1
+#endif
+#ifndef SNOR_FUSED_LAMBDA
+#define SNOR_FUSED_LAMBDA 1
+#endif
+
 // Parameter tensor load/store by dtype code (0=fp32, 1=bf16, 2=fp16)
 __device__ __forceinline__ float b_load(const void* p, int i, int dtype) {
     if (dtype == 0) return reinterpret_cast<const float*>(p)[i];
@@ -350,10 +362,17 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
             float vhat_o = v_opt / fmaxf(d_old_o, d_safe);
             float vhat_r = v_raw / fmaxf(d_old_r, d_safe);
             float T_init = fmaxf(t_min, kappa * rg);
+#if SNOR_SQRT_THRESHOLD
+            // 平方域：sqrt(max(cg^2*(vhat_o+eps), cr^2*(vhat_r+eps), T_init^2))
+            float T_target = sqrtf(fmaxf(fmaxf(c_g * c_g * fmaxf(vhat_o + eps, 0.0f),
+                                               c_r * c_r * fmaxf(vhat_r + eps, 0.0f)),
+                                          T_init * T_init));
+#else
             float T_base = c_g * sqrtf(fmaxf(vhat_o + eps, 0.0f));
             float T_target = fmaxf(fmaxf(T_base,
                                         c_r * sqrtf(fmaxf(vhat_r + eps, 0.0f))),
                                    T_init);
+#endif
             T_target = fminf(T_target, tmax);
             float T0 = fmaxf(Tp, t_min);
             float T = (T_target > T0) ? fminf(T_target, T0 * (1.0f + delta_rate))
@@ -408,7 +427,7 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
                 c *= s_alpha * (1.0f - 0.5f * alert);
                 cf[b * 2] = c;
-                cf[b * 2 + 1] = rsqrtf(fmaxf(denom, 0.0f));
+                cf[b * 2 + 1] = rsqrtf(fmaxf(denom + eps, 0.0f));
                 if (diag_on) bstore_bf(diag, total_blocks + b, q_raw);  // raw_energy BF16
             } else {
                 cf[b * 2] = -1.0f;  // sentinel: skip update
@@ -458,6 +477,7 @@ __global__ void blapo_update(const long long* I, const int* X, int count,
         __syncthreads();
         bool ok = (s_c >= 0.0f);
         float c = s_c, inv = s_inv, T = s_T, ag = s_ag;
+        float step_scale = lr * c * inv;   // λ = η·c'·inv，循环外算一次
 
         float du = 0, w2 = 0;
         for (int j = tid; j < k; j += 256) {
@@ -468,8 +488,12 @@ __global__ void blapo_update(const long long* I, const int* X, int count,
                 float nw = wv;
                 if (ok) {
                     float gc = fminf(fmaxf(gv, -T), T);   // clipped grad: register
+#if SNOR_FUSED_LAMBDA
+                    nw = fmaf(-step_scale, gc, wv * ag);  // w' = a_g*w - λ*g_c
+#else
                     float u = gc * inv;                    // preconditioned: register
                     nw = fmaf(-lr * c, u, wv * ag);         // fused update, FP32
+#endif
                     b_store(pp, i, nw, dtype);
                 }
                 float d = nw - wv;
@@ -582,9 +606,15 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
             float vhat_o = v_opt / fmaxf(d_old_o, d_safe);
             float vhat_r = v_raw / fmaxf(d_old_r, d_safe);
             float T_init = fmaxf(t_min, kappa * rg);
+#if SNOR_SQRT_THRESHOLD
+            float T_target = sqrtf(fmaxf(fmaxf(c_gv * c_gv * fmaxf(vhat_o + eps, 0.0f),
+                                               c_r * c_r * fmaxf(vhat_r + eps, 0.0f)),
+                                          T_init * T_init));
+#else
             float T_base = c_gv * sqrtf(fmaxf(vhat_o + eps, 0.0f));
             float T_target = fmaxf(fmaxf(T_base,
                                         c_r * sqrtf(fmaxf(vhat_r + eps, 0.0f))), T_init);
+#endif
             T_target = fminf(T_target, tmax);
             float T0 = fmaxf(Tp, t_min);
             float T = (T_target > T0) ? fminf(T_target, T0 * (1.0f + delta_rate))
@@ -643,7 +673,7 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
                 c *= s_alpha * (1.0f - 0.5f * alert);
                 cf[b * 2] = c;
-                cf[b * 2 + 1] = rsqrtf(fmaxf(denom, 0.0f));
+                cf[b * 2 + 1] = rsqrtf(fmaxf(denom + eps, 0.0f));
                 vo[b] = v_opt_n;
                 bstore_bf(vr, b, v_raw_n);
                 tp[b] = T;
@@ -660,12 +690,17 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
         float du = 0.0f, w2sum = 0.0f;
         if (s_c >= 0.0f) {
             float c = s_c, inv = s_inv, ag = s_ag;
+            float step_scale = lr * c * inv;   // λ = η·c'·inv
             for (int j = tid; j < k; j += 256) {
                 int i = start + j;
                 if (i < n) {
                     float wv = sw[j];
+#if SNOR_FUSED_LAMBDA
+                    float nw = fmaf(-step_scale, sg[j], wv * ag);
+#else
                     float u = sg[j] * inv;
                     float nw = fmaf(-lr * c, u, wv * ag);
+#endif
                     b_store(pp, i, nw, dtype);
                     if (diag_on) { float d = nw - wv; du += d * d; w2sum += wv * wv; }
                 }
@@ -861,6 +896,7 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
         __syncthreads();
         bool ok = (s_c >= 0.0f);
         float c = s_c, inv = s_inv, T = s_T, ag = s_ag;
+        float step_scale = lr * c * inv;   // λ = η·c'·inv，循环外算一次
 
         float du = 0, w2 = 0;
         for (int j = tid; j < k; j += 256) {
@@ -871,8 +907,12 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
                 float nw = wv;                       // finite-skip keeps old w
                 if (ok) {
                     float gc = fminf(fmaxf(gv, -T), T);
+#if SNOR_FUSED_LAMBDA
+                    nw = fmaf(-step_scale, gc, wv * ag);
+#else
                     float u = gc * inv;
                     nw = fmaf(-lr * c, u, wv * ag);   // fused update, FP32
+#endif
                     b_store(pp, i, nw, dtype);        // actual write-back
                 }
                 // Accumulate the ROUNDED stored value: bf16/fp16 params must
@@ -965,10 +1005,16 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
             float vhat_o = v_opt / fmaxf(d_old_o, d_safe);
             float vhat_r = v_raw / fmaxf(d_old_r, d_safe);
             float T_init = fmaxf(t_min, kappa * rg);
+#if SNOR_SQRT_THRESHOLD
+            float T_target = sqrtf(fmaxf(fmaxf(c_gv * c_gv * fmaxf(vhat_o + eps, 0.0f),
+                                               c_r * c_r * fmaxf(vhat_r + eps, 0.0f)),
+                                          T_init * T_init));
+#else
             float T_base = c_gv * sqrtf(fmaxf(vhat_o + eps, 0.0f));
             float T_target = fmaxf(fmaxf(T_base,
                                         c_r * sqrtf(fmaxf(vhat_r + eps, 0.0f))),
                                    T_init);
+#endif
             T_target = fminf(T_target, tmax);
             float T0 = fmaxf(Tp, t_min);
             float T = (T_target > T0) ? fminf(T_target, T0 * (1.0f + delta_rate))
@@ -1026,7 +1072,7 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                 float h = (v_raw_n + eps) / fmaxf(v_opt_n + eps, eps);
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
                 c *= s_alpha * (1.0f - 0.5f * alert);
-                cf[b * 2] = c; cf[b * 2 + 1] = rsqrtf(fmaxf(denom, 0.0f));
+                cf[b * 2] = c; cf[b * 2 + 1] = rsqrtf(fmaxf(denom + eps, 0.0f));
                 vo[b] = v_opt_n; bstore_bf(vr, b, v_raw_n); tp[b] = T;
                 if (diag_on) bstore_bf(diag, total_blocks + b, q_raw);
                 s_c = c; s_inv = cf[b * 2 + 1];
@@ -1040,14 +1086,19 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
         float du = 0.0f, w2sum = 0.0f;
         if (s_c >= 0.0f) {
             float c = s_c, inv = s_inv, ag = s_ag;
+            float step_scale = lr * c * inv;   // λ = η·c'·inv
             for (int j = tid; j < k; j += 256) {
                 int i = start + j;
                 if (i < n) {
                     float gv = RELOAD ? b_load(gp, i, dtype) : 0.0f;
                     float wv = RELOAD ? b_load(pp, i, dtype) : sw[j];
                     float gc = RELOAD ? fminf(fmaxf(gv, -T), T) : sg[j];
+#if SNOR_FUSED_LAMBDA
+                    float nw = fmaf(-step_scale, gc, wv * ag);
+#else
                     float u = gc * inv;
                     float nw = fmaf(-lr * c, u, wv * ag);
+#endif
                     b_store(pp, i, nw, dtype);
                     float nws = b_stored(nw, dtype);   // ROUNDED stored value
                     if (g >= 0 && g < 8) tacc[g] = fmaf(nws, nws, tacc[g]);
