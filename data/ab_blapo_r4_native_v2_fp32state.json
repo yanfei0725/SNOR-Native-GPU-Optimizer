@@ -1,0 +1,36 @@
+{
+  "seed": 20261212,
+  "shape": [
+    2,
+    16,
+    9,
+    16,
+    16
+  ],
+  "steps": 8,
+  "warmup": 2,
+  "accum": 1,
+  "baseline": {
+    "arm": "native_off",
+    "median": 3.248,
+    "mean": 3.283571428571429,
+    "wall": 53.97846529999515,
+    "peak": 18.412264347076416,
+    "loss_last": 0.4006,
+    "n": 7,
+    "log_tail": "lse, 'mean': 0.0}, 'fsq_target_forbidden': True, 'four_adapters': True}\n[nextgen] pra={'stage': 'structure', 'step': 0, 'terminated': False, 'reason': '', 'struct_weight': 1.0, 'rel_weight': 0.0}\n[nextgen] world_obj=True p2_active=True\n[nextgen] optimizer=Adafactor 原生（回滚路径） kwargs=['beta2_decay', 'd', 'eps', 'foreach', 'lr', 'maximize', 'weight_decay']\n[nextgen] optimizer-stream-overlap=ON (event ordered)\n[step 0] loss=0.6678 dt=9.327s peak=18.41GB | fb=6.12 clip=0.29 step=2.92 ema=0.00 | pra=structure\n[step 1] loss=0.5689 dt=3.527s peak=18.41GB | fb=0.79 clip=0.03 step=2.66 ema=0.00 | pra=structure\n[step 2] loss=0.5379 dt=3.156s peak=18.41GB | fb=0.84 clip=0.03 step=2.27 ema=0.00 | pra=structure\n[step 3] loss=0.5597 dt=3.196s peak=18.40GB | fb=0.81 clip=0.03 step=2.35 ema=0.00 | pra=structure\n[step 4] loss=0.5429 dt=3.248s peak=18.40GB | fb=0.81 clip=0.03 step=2.40 ema=0.00 | pra=structure\n[step 5] loss=0.5472 dt=3.272s peak=18.41GB | fb=0.82 clip=0.03 step=2.41 ema=0.00 | pra=structure\n[step 6] loss=0.8672 dt=3.193s peak=18.40GB | fb=0.79 clip=0.03 step=2.35 ema=0.00 | pra=structure\n[step 7] loss=0.5728 dt=3.520s peak=18.40GB | fb=0.84 clip=0.03 step=2.64 ema=0.00 | pra=structure\n[step 8] loss=0.4006 dt=3.400s peak=18.41GB | fb=0.83 clip=0.03 step=2.53 ema=0.00 | pra=structure\n[step 9] loss=0.2474 dt=3.249s peak=18.41GB | fb=0.84 clip=0.03 step=2.37 ema=0.00 | pra=structure\n[nextgen] params=3,490,451,583 (3.490B)\n[nextgen] step_median=3.248s min=3.156s n=8 peak_max=18.41GB\n"
+  },
+  "blapo": {
+    "arm": "blapo_r4",
+    "median": 1.584,
+    "mean": 1.6102857142857143,
+    "wall": 28.864368100010324,
+    "peak": 12.779705047607422,
+    "loss_last": 0.4007,
+    "n": 7,
+    "log_tail": " {'n': 0, 'independent': False, 'mean': 0.0}, 'fsq_target_forbidden': True, 'four_adapters': True}\n[nextgen] pra={'stage': 'structure', 'step': 0, 'terminated': False, 'reason': '', 'struct_weight': 1.0, 'rel_weight': 0.0}\n[nextgen] world_obj=True p2_active=True\n[nextgen] optimizer=BLAPO(SGAO-R4 calibrated, groups=attention,output,ffn,norm,aux,generic)\n[nextgen] optimizer-stream-overlap=ON (event ordered)\n[step 0] loss=0.6678 dt=1.732s peak=12.73GB | fb=0.75 clip=0.03 step=0.74 ema=0.21 | pra=structure\n[step 1] loss=0.5690 dt=2.350s peak=12.78GB | fb=0.93 clip=0.03 step=1.20 ema=0.18 | pra=structure\n[step 2] loss=0.5380 dt=1.690s peak=12.78GB | fb=0.77 clip=0.03 step=0.66 ema=0.18 | pra=structure\n[step 3] loss=0.5598 dt=1.584s peak=12.78GB | fb=0.73 clip=0.03 step=0.64 ema=0.17 | pra=structure\n[step 4] loss=0.5429 dt=1.652s peak=12.78GB | fb=0.78 clip=0.03 step=0.64 ema=0.18 | pra=structure\n[step 5] loss=0.5472 dt=1.584s peak=12.78GB | fb=0.71 clip=0.03 step=0.64 ema=0.18 | pra=structure\n[step 6] loss=0.8673 dt=1.625s peak=12.78GB | fb=0.77 clip=0.03 step=0.63 ema=0.18 | pra=structure\n[step 7] loss=0.5729 dt=1.553s peak=12.78GB | fb=0.67 clip=0.03 step=0.67 ema=0.18 | pra=structure\n[step 8] loss=0.4007 dt=1.584s peak=12.78GB | fb=0.78 clip=0.03 step=0.56 ema=0.17 | pra=structure\n[step 9] loss=0.2475 dt=1.608s peak=12.78GB | fb=0.71 clip=0.03 step=0.66 ema=0.18 | pra=structure\n[nextgen] params=3,490,451,583 (3.490B)\n[nextgen] step_median=1.596s min=1.553s n=8 peak_max=12.78GB\n"
+  },
+  "median_delta_pct": -51.231527093596064,
+  "peak_delta_gb": -5.632559299468994,
+  "verdict": "BLAPO_FASTER"
+}

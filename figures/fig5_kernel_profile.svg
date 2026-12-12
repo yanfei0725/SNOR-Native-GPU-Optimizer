@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 520" font-family="Segoe UI, Arial, sans-serif">
+  <rect width="900" height="520" fill="#ffffff"/>
+  <text x="450" y="42" text-anchor="middle" font-size="24" font-weight="bold" fill="#1a1a1a">Where the time goes</text>
+  <text x="450" y="68" text-anchor="middle" font-size="14" fill="#555">URSA one-step HIP event profile; total span ~291.5 ms, GPU busy &gt; 99.9%</text>
+  <text x="450" y="88" text-anchor="middle" font-size="13" fill="#777">Kernel launch gaps total only 0.057 ms (6-kernel) / 0.003 ms (BLAPO-S).</text>
+
+  <text x="105" y="145" font-size="15" font-weight="bold" fill="#333">6-kernel path</text>
+  <rect x="105" y="170" width="690" height="42" fill="#f2f2f2"/>
+  <rect x="105" y="170" width="48" height="42" fill="#e05252"/>
+  <text x="129" y="197" text-anchor="middle" font-size="11" fill="#fff">RG tile</text>
+  <rect x="153" y="170" width="47" height="42" fill="#4f6bed"/>
+  <text x="176" y="197" text-anchor="middle" font-size="10" fill="#fff">stats</text>
+  <rect x="200" y="170" width="30" height="42" fill="#3f8f5f"/>
+  <text x="215" y="197" text-anchor="middle" font-size="10" fill="#fff">upd</text>
+  <rect x="230" y="170" width="565" height="42" fill="#ffffff" stroke="#bbb"/>
+  <text x="512" y="197" text-anchor="middle" font-size="12" fill="#666">gap + tiny kernels: ~33 ms</text>
+  <text x="105" y="232" font-size="12" fill="#444">RG tile 258.594 ms = 88.7% of span. Block stats 20.025 ms; update 12.841 ms; launch gaps 0.057 ms.</text>
+
+  <text x="105" y="290" font-size="15" font-weight="bold" fill="#333">BLAPO-S 2-kernel path</text>
+  <rect x="105" y="315" width="690" height="42" fill="#f2f2f2"/>
+  <rect x="105" y="315" width="599" height="42" fill="#e05252"/>
+  <text x="404" y="342" text-anchor="middle" font-size="13" fill="#fff">one-pass group RMS 253.164 ms</text>
+  <rect x="704" y="315" width="90" height="42" fill="#e0a13c"/>
+  <text x="749" y="342" text-anchor="middle" font-size="11" fill="#fff">fused 38.2 ms</text>
+  <text x="105" y="377" font-size="12" fill="#444">Fusing stats + state + update removes a full-pass coef buffer but cannot remove the mandatory weight-square pass.</text>
+
+  <line x1="105" y1="410" x2="795" y2="410" stroke="#ddd"/>
+  <text x="105" y="440" font-size="14" font-weight="bold" fill="#333">Interpretation</text>
+  <text x="105" y="465" font-size="13" fill="#555">Not launch-bound. Not spill-bound (ISA private segment = 0). Not state-RW-bound (state &lt; 15 MB).</text>
+  <text x="105" y="488" font-size="13" fill="#555">Bound by streaming all weights for group RMS; adaptive fallback to Adafactor is used for small workloads.</text>
+</svg>

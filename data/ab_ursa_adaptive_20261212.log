@@ -1,0 +1,16 @@
+[ERROR] amdgpu-arch not found.
+[AB-URSA-ADP] loading model...
+[URSA] layers=28 hidden=1024 missing=1 params=661,312,512
+K:\ai\LoomVideo\LoomVideo-src\.venv\Lib\site-packages\transformers\integrations\sdpa_attention.py:96: UserWarning: 1Torch was not compiled with memory efficient attention. (Triggered internally at B:\src\torch\aten\src\ATen\native\transformers\hip\sdp_utils.cpp:769.)
+  attn_output = torch.nn.functional.scaled_dot_product_attention(
+[AB-URSA-ADP] order1 adafactor   median=0.1135s peak=5.414GB profile=None
+[blapo-native] eager plan ready: blocks=484111 groups=3 path=large buffers_resident=1 warmup=1 init=8.1ms
+[AB-URSA-ADP] order1 snor_large  median=0.293s peak=6.3GB profile=[6.0, 0.0206, 258.594, 0.0019, 20.0251, 0.0006, 12.8405, 0.0, 0.0318, 0.0039, 0.0092, 0.004, 0.007, 0.0, 0.0, 291.5478]
+[blapo-native] eager plan ready: blocks=484111 groups=3 path=small buffers_resident=1 warmup=1 init=17.9ms
+[AB-URSA-ADP] order1 snor_small  median=0.2889s peak=7.191GB profile=[2.0, 253.1639, 38.2085, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0026, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 291.3859]
+[blapo-native] eager plan ready: blocks=484111 groups=3 path=small buffers_resident=1 warmup=1 init=160.6ms
+[AB-URSA-ADP] order2 snor_small  median=0.29s peak=8.083GB profile=[2.0, 257.6957, 34.6316, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0026, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 292.3393]
+[blapo-native] eager plan ready: blocks=484111 groups=3 path=large buffers_resident=1 warmup=1 init=294.0ms
+[AB-URSA-ADP] order2 snor_large  median=0.2965s peak=8.982GB profile=[6.0, 0.013, 261.752, 0.002, 18.1918, 0.0021, 12.883, 0.0, 0.0178, 0.0038, 0.0085, 0.0039, 0.0081, 0.0, 0.0, 292.894]
+[AB-URSA-ADP] order2 adafactor   median=0.1141s peak=8.98GB profile=None
+[AB-URSA-ADP] report K:\ai\_engines\2026-12-01-16-45-03\outputs\ab_ursa_adaptive_20261212.json

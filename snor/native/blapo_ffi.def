@@ -1,0 +1,9 @@
+LIBRARY blapo_ffi
+EXPORTS
+  snor_blapo_set_workers
+  snor_blapo_version
+  snor_blapo_abi_hash
+  snor_blapo_step
+  snor_blapo_step_s
+  snor_blapo_set_profile
+  snor_blapo_profile_get

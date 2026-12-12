@@ -1,0 +1,21 @@
+[ERROR] amdgpu-arch not found.
+[audit] PASS binary_version_check: DLL identity validated
+[blapo-native] eager plan ready: blocks=3 groups=1 buffers_resident=1 warmup=1 init=561.7ms
+[audit] PASS eager_plan_built: blocks=3
+[audit] PASS int32_index_range: max_idx=2048
+[audit] PASS no_elem_prefix_overflow: total_blocks=3
+[blapo-native] eager plan ready: blocks=3 groups=1 buffers_resident=1 warmup=1 init=0.6ms
+[audit] PASS multistep_parity_5: max_abs=2.38e-07
+[blapo-native] eager plan ready: blocks=1 groups=1 buffers_resident=1 warmup=1 init=0.9ms
+[audit] PASS nan_gate_params_finite: params stay finite with NaN grad
+[audit] PASS nan_gate_state_not_corrupted: v_opt state finite after NaN
+[blapo-native] eager plan ready: blocks=1 groups=1 buffers_resident=1 warmup=1 init=0.5ms
+[audit] PASS grad_none_no_crash: grad=None step survived
+[blapo-native] eager plan ready: blocks=1 groups=1 buffers_resident=1 warmup=1 init=0.5ms
+[audit] PASS lr_refresh: 1.00e-03 -> 5.00e-04
+[blapo-native] eager plan ready: blocks=1 groups=1 buffers_resident=1 warmup=1 init=0.4ms
+[audit] PASS bf16_param_step: max_abs=0.00e+00
+[audit] PASS warmup_idempotent: double warmup no-op
+[audit] PASS arena_ptr_stable: state ptr unchanged
+[audit] SUMMARY total=12 fail=0
+ALL_AUDIT_CHECKS_OK

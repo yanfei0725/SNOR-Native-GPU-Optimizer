@@ -1,0 +1,23 @@
+LIBRARY snor_adafactor_ffi
+EXPORTS
+  snor_set_workers
+  snor_group_param_norm
+  snor_group_scalar_pre1
+  snor_group_scalar_coef
+  snor_group_row_col
+  snor_group_row_var_mean
+  snor_group_update_norm
+  snor_group_factored_final
+  snor_group_vector_var_update
+  snor_group_vector_update_norm
+  snor_group_vector_final
+  snor_scalar_pre1
+  snor_scalar_coef
+  snor_param_norm_sq
+  snor_row_col_update
+  snor_row_var_mean
+  snor_factored_update_norm
+  snor_factored_final
+  snor_vector_var_update
+  snor_vector_update_norm
+  snor_vector_final

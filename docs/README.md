@@ -1,0 +1,63 @@
+# SNOR — Native GPU Optimizer Runtime
+
+独立的原生 GPU 优化器项目。**不是 Sαkiko 的内部组件**：只依赖 PyTorch + 编译后的 HIP/CUDA 后端，可被任何 PyTorch 训练脚本直接导入。
+
+## 本项目的两个优化器
+
+| 公式 | 优化器 | 公式来源 | 状态 |
+|---|---|---|---|
+| Adafactor（torch 原生公式） | **SNOR**（SNORAdafactor 为其原生加速实现） | torch.optim.Adafactor | 数学对齐，逐参数 GPU→CPU 同步移到设备端；省显存但端到端不比原生快 |
+| **BLAPO** | **SNOR**（同一优化器的 SGAO-R4 路径） | 用户文档 `SGAO-R4：Block-Local Online Tru...` | 原生 HIP 路径；满宽 16 步 A/B 快 ~50%、省 5.6GB、loss 轨迹对齐；`PYRAGATE_NG_R4_BLAPO=1` 开启 |
+
+**命名（用户钦定）**：**SNOR 是优化器名字**，BLAPO 是公式名（来自 SGAO-R4 文档）。SNOR 同一个优化器可走两条公式路径：原生 Adafactor 公式（SNORAdafactor）或 BLAPO 公式（`r4_blapo.py` / `BLAPO` 类）。不要写成"SNOR-BLAPO"当作独立产品名。详见 `SNOR_R4_IMPLEMENTATION_SPEC.md`。
+
+```python
+from snor import SNORAdafactor
+opt = SNORAdafactor(model.parameters(), lr=1e-4, beta2_decay=-0.8,
+                    eps=(None, 1e-3), weight_decay=0.01, d=1.0)
+# 数学对齐 torch.optim.Adafactor，逐参数 GPU→CPU 同步移到设备端标量。
+```
+
+## 设计要点
+
+- **GPU-resident scalar**：step/rho/alpha/coef 全部是设备端 float32 tensor，优化器内部零 `.item()` 同步。
+- **Native HIP backend**：descriptor 驱动的批量参数更新（Grid-Stride Worker Pool，W = CU×r），每步只更新 grad 指针，descriptor 常驻 GPU。
+- **数值一致性**：fp32 rel ≤ 9e-06，bf16 rel ≤ 4e-04（对 torch.optim.Adafactor，多形状 + 混合精度 parity 测试通过）。
+- **可回滚**：`native=False` 委托给 `torch.optim.Adafactor`。
+
+## 四级兼容目标（诚实状态）
+
+| Level | 目标 | 状态 | 说明 |
+|---|---|---|---|
+| **L1** | 标准 PyTorch 单 GPU 模型，直接替换 Adafactor | ✅ 已实现 | `tests/test_level1_dropin.py`：普通 nn.Module 上 loss 轨迹与 Adafactor 一致 |
+| **L2** | 多参数组 / 混合精度 / 动态参数集 / LR Scheduler | ✅ 已实现 | param_groups 每步收集；fp32/bf16/fp16；参数集变化触发 plan 重建；`_hyper_sig()` 让 lr/wd 变化触发重建 |
+| **L3** | DDP / FSDP 分布式训练 | ⚪ 设计预留 | 当前单卡路径可用；DDP 下各 rank 独立优化本地 shard 可行但未实测；FSDP flatten/shard 参数需专门适配，**未实现** |
+| **L4** | HIP / CUDA 后端，算法与硬件解耦 | ⚠️ HIP 已实现 / CUDA 未实现 | 算法层（Python）与后端（native/）已分层；HIP DLL 可用；CUDA kernel 需另写，**未实现** |
+
+标记说明：✅ 实测通过；⚠️ 部分实现；⚪ 仅设计/接口预留，**不代表已实现**。
+
+## 目录
+
+```
+snor/
+  __init__.py              # 公共入口：from snor import SNORAdafactor
+  native_adafactor.py      # 优化器：state / 静态 plan / grouped device 执行
+  geometry.py, registry.py # R0 参数几何与分类（元数据层，可选）
+  native/                  # HIP 后端：raw HIP kernel + ctypes FFI + 构建脚本
+  tests/                   # 各 Level 的验证脚本
+```
+
+## 构建 HIP 后端
+
+- Windows：`native/build_snor_adafactor_ffi_win.bat`（需 `C:\rocm` junction + `.def` 导出）
+- Linux/WSL：`python native/build_snor_native.py`
+
+未编译后端时 `native=False` 仍可用（纯 PyTorch 回退）。
+
+## 环境变量
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `SNOR_WORKER_RATIO` | 4 | Grid-Stride worker = CU 数 × r（1–8） |
+| `SNOR_GROUP_DEBUG` | 0 | bucket 调度调试日志 |
+| `SNOR_GROUP_SKIP` | 0 | 分阶段跳过（定位用） |

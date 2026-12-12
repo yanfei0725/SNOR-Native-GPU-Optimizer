@@ -1,0 +1,374 @@
+"""BLAPO-R4 native backend: Python is glue only (v3 precision-tuned).
+
+Algorithm lives entirely in native/blapo_ffi.cpp (HIP). This module only:
+  1. builds GPU-resident descriptors ONCE (int64 pointer array + int32 index array),
+  2. each step writes dynamic grad pointers + lr-dependent hyper in place,
+  3. issues ONE FFI call -> 6 device kernels.
+
+Precision policy:
+  FP32 state: v_opt, T, coef, group d_opt/d_raw, hyper.
+  BF16 state: v_raw (EMA accumulated FP32 then cast), telemetry (update_rms/raw_energy).
+  INT32: descriptor indices. No temp tensor materialisation in step path.
+"""
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+from typing import Optional
+
+import torch
+
+from .workload import analyze_groups, small_workload
+
+_I_STRIDE = 6   # pointer fields (int64)
+_X_STRIDE = 6   # index fields (int32): n/dtype/k/nblocks/block_off/gid
+_H_STRIDE = 24
+
+
+def _dtype_code(dtype: torch.dtype) -> int:
+    if dtype == torch.float32:
+        return 0
+    if dtype == torch.bfloat16:
+        return 1
+    if dtype == torch.float16:
+        return 2
+    raise TypeError(f"[blapo-native] unsupported dtype: {dtype}")
+
+
+class _CtypesBlapoExt:
+    def __init__(self, dll_path: Path):
+        import ctypes
+        self._dll = ctypes.CDLL(str(dll_path))
+        U, I = ctypes.c_ulonglong, ctypes.c_int
+        # Binary identity check: refuse stale/incompatible DLL (kernel version,
+        # ABI, precision layout must match the Python glue layer).
+        expect_ver = 4 * 1000000 + 20261213
+        if hasattr(self._dll, "snor_blapo_version"):
+            vfn = getattr(self._dll, "snor_blapo_version")
+            vfn.restype = I
+            got = vfn()
+            if got != expect_ver:
+                raise RuntimeError(
+                    f"[blapo-native] DLL version mismatch: got {got}, "
+                    f"expected {expect_ver}. Rebuild blapo_ffi.dll.")
+        self._step = getattr(self._dll, "snor_blapo_step")
+        self._step.argtypes = [U] * 10 + [I] * 4
+        self._step.restype = None
+        self._set_workers = getattr(self._dll, "snor_blapo_set_workers")
+        self._set_workers.argtypes = [I]
+        self._set_workers.restype = None
+        self.has_small = hasattr(self._dll, "snor_blapo_step_s")
+        if self.has_small:
+            self._step_s = getattr(self._dll, "snor_blapo_step_s")
+            self._step_s.argtypes = [U] * 15 + [I] * 4
+            self._step_s.restype = None
+        self.has_profile = hasattr(self._dll, "snor_blapo_profile_get")
+        if self.has_profile:
+            self._set_profile = getattr(self._dll, "snor_blapo_set_profile")
+            self._set_profile.argtypes = [I]
+            self._set_profile.restype = None
+            self._profile_get = getattr(self._dll, "snor_blapo_profile_get")
+            self._profile_get.argtypes = [U]
+            self._profile_get.restype = None
+        else:
+            self._set_profile = None
+            self._profile_get = None
+
+    def set_workers(self, n: int):
+        self._set_workers(int(n))
+
+    def set_profile(self, on: bool):
+        if self._set_profile is not None:
+            self._set_profile(int(bool(on)))
+
+    def profile_last(self, device):
+        if self._profile_get is None:
+            return None
+        # HIP event API is a host call: the output buffer must be pinned/host
+        # memory, not a CUDA/HIP device allocation.
+        out = torch.zeros(16, dtype=torch.float32)
+        self._profile_get(out.data_ptr())
+        return [round(float(x), 4) for x in out.tolist()]
+
+    def step_s(self, I, X, F, H, rsum, rcount, rgroup, dopt, draw,
+               dopt_next, draw_next, gfirst, diag, counter, group_cta,
+               count, G, total_blocks, diag_on):
+        self._step_s(I, X, F, H, rsum, rcount, rgroup, dopt, draw,
+                     dopt_next, draw_next, gfirst, diag, counter, group_cta,
+                     count, G, total_blocks, diag_on)
+
+    def step(self, I: int, X: int, F: int, H: int, rsum: int, rcount: int,
+             rgroup: int, dopt: int, draw: int, diag: int, count: int,
+             G: int, total_blocks: int, diag_on: int):
+        self._step(I, X, F, H, rsum, rcount, rgroup, dopt, draw, diag,
+                   count, G, total_blocks, diag_on)
+
+
+_DLL = Path(os.environ.get(
+    "SNOR_BLAPO_DLL",
+    str(Path(__file__).resolve().parent / "native" / "blapo_ffi.dll")))
+_EXT: Optional[_CtypesBlapoExt] = None
+_WARMED = False
+
+
+def native_available() -> bool:
+    return _DLL.exists()
+
+
+def warmup_native():
+    """Run all 6 kernels once on an ISOLATED dummy buffer, then discard.
+
+    Warms GPU clocks, driver module load and instruction/data caches WITHOUT
+    touching any real optimizer state or model weights. Called once at startup.
+    """
+    global _WARMED
+    if _WARMED:
+        return
+    ext = _get_ext()
+    dev = torch.device("cuda", torch.cuda.current_device())
+    dummy = torch.nn.Parameter(torch.zeros(1024, device=dev, dtype=torch.float32))
+    dummy.grad = torch.zeros(1024, device=dev, dtype=torch.float32)
+
+    class _Duck:
+        param_groups = [{
+            "params": [dummy], "lr": 1e-4, "beta": 0.95,
+            "beta_o": 0.95, "beta_r": 0.95, "eps": 1e-8, "eps_w": 1e-8,
+            "eps_c": 1e-8, "d_safe": 1e-8, "weight_decay": 0.0,
+            "rho": 1.0, "cap_max": 1.0, "block_min": 1024,
+            "block_ratio": 1.0, "chunk_size": 4096, "c_g": 1.2, "c_r": 1.0,
+            "delta_rate": 0.05, "threshold_max": 1e3, "tau_s": 0.2,
+            "tau_h": 1.5, "t_min": 1e-8, "kappa": 0.05,
+            "beta_min": 1e-4, "beta_max": 0.9999, "smooth_k": 3.0,
+            "exp_weight_decay": False, "use_trust_ratio": False,
+            "adaptive_beta": False, "hybrid_rank1": False,
+            "beta_schedule": False, "relative_eps": False,
+            "lion_branches": False, "smooth_bound": False,
+            "host_progress": False, "group_name": "generic",
+        }]
+
+    plan = NativeBlapoPlan(_Duck())
+    plan.small_supported = ext.has_small
+    # Warm both paths once; the dummy state is discarded afterwards.
+    if ext.has_small:
+        old_path = plan.path
+        plan.path = "small"
+        plan.step(ext)
+        plan.path = "large"
+        plan.step(ext)
+        plan.path = old_path
+    else:
+        plan.step(ext)
+    torch.cuda.synchronize(dev)
+    _WARMED = True
+
+
+def _get_ext():
+    global _EXT
+    if _EXT is None:
+        if not _DLL.exists():
+            raise RuntimeError(f"[blapo-native] DLL missing: {_DLL}")
+        _EXT = _CtypesBlapoExt(_DLL)
+        _EXT.set_workers(int(os.environ.get("BLAPO_WORKERS", "512")))
+        prof = os.environ.get("BLAPO_PROFILE", "0").strip().lower() not in {
+            "0", "false", "no", "off"}
+        _EXT.set_profile(prof)
+    return _EXT
+
+
+class NativeBlapoPlan:
+    def __init__(self, opt):
+        self.opt = opt
+        groups = opt.param_groups
+        G = len(groups)
+        self.G = G
+        device = None
+        entries = []
+        for gid, g in enumerate(groups):
+            block_min = int(g["block_min"])
+            ratio = float(g["block_ratio"])
+            for p in g["params"]:
+                if not p.requires_grad:
+                    continue
+                if device is None:
+                    device = p.device
+                k = self._block_count(p, block_min, ratio)
+                n = p.numel()
+                entries.append(dict(p=p, gid=gid, k=k, n=n,
+                                    nblocks=(n + k - 1) // k,
+                                    dtype=_dtype_code(p.dtype)))
+        if not entries:
+            raise RuntimeError("[blapo-native] no trainable parameters")
+        self.device = device
+        self.entries = entries
+        self.count = len(entries)
+
+        block_off = 0
+        for e in entries:
+            e["block_off"] = block_off
+            block_off += e["nblocks"]
+        self.total_blocks = block_off
+
+        # ---- GPU Memory Arena: two contiguous allocations instead of 11 ----
+        # FP32 arena: v_opt[N] | T[N] | coef[2N] | d_opt[G] | d_raw[G] |
+        #             hyper[G*24] | rsum[G] | rcount[G] | rgroup[G]
+        # BF16 arena: v_raw[N] | diag[2N] (diag may alias v_raw when off)
+        NB = self.total_blocks
+        fp32_layout = [
+            ("v_opt", NB), ("T", NB), ("coef", 2 * NB),
+            ("d_opt", G), ("d_raw", G), ("d_opt_next", G), ("d_raw_next", G),
+            ("hyper", G * _H_STRIDE),
+            ("rsum", G), ("rcount", G), ("rgroup", G),
+        ]
+        fp32_off = 0
+        fp32_offsets = {}
+        for name, n in fp32_layout:
+            fp32_offsets[name] = fp32_off
+            fp32_off += n
+        fp32_off = (fp32_off + 255) // 256 * 256   # 256-element alignment
+        self._fp32_arena = torch.zeros(fp32_off, dtype=torch.float32, device=device)
+        for name, n in fp32_layout:
+            setattr(self, name, self._fp32_arena[fp32_offsets[name]:fp32_offsets[name] + n])
+        for gid, g in enumerate(groups):
+            self.rcount[gid] = sum(p.numel() for p in g["params"] if p.requires_grad)
+
+        self.diag_on = os.environ.get("BLAPO_DIAG", "0").strip().lower() not in {
+            "0", "false", "no", "off"}
+        bf16_n = NB + (2 * NB if self.diag_on else 0)
+        self._bf16_arena = torch.zeros(bf16_n, dtype=torch.bfloat16, device=device)
+        self.v_raw = self._bf16_arena[0:NB]
+        self.diag = self._bf16_arena[NB:NB + 2 * NB] if self.diag_on else self.v_raw
+
+        ptrs, idxs = [], []
+        for e in entries:
+            p = e["p"]
+            ptrs.extend([p.data_ptr(), 0, self.v_opt.data_ptr(),
+                         self.v_raw.data_ptr(), self.T.data_ptr(),
+                         self.coef.data_ptr()])
+            idxs.extend([e["n"], e["dtype"], e["k"], e["nblocks"],
+                         e["block_off"], e["gid"]])
+        self.ptrs_t = torch.tensor(ptrs, dtype=torch.int64, device=device)
+        self.idxs_t = torch.tensor(idxs, dtype=torch.int32, device=device)
+        self.floats_t = torch.zeros(1, dtype=torch.float32, device=device)  # unused FFI F
+
+        # ---- BLAPO Adaptive Execution: workload-driven path selection ----
+        workers = int(os.environ.get("BLAPO_WORKERS", "512"))
+        self.grid_count = min(max(1, workers), self.count)
+        try:
+            cu = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        except Exception:
+            cu = 42
+        report = analyze_groups("runtime-plan", groups, cu_count=cu,
+                                worker_cap=max(1, workers))
+        self.workload = report.to_dict()
+        path_env = os.environ.get("SNOR_R4_PATH", "auto").strip().lower()
+        if path_env not in {"auto", "large", "small"}:
+            raise RuntimeError(f"[blapo-native] invalid SNOR_R4_PATH={path_env}")
+        self.small_eligible = bool(small_workload(report))
+        if path_env == "small" and not self.small_eligible:
+            raise RuntimeError(
+                "[blapo-native] SNOR_R4_PATH=small is invalid for this plan: "
+                f"params={report.total_params} blocks={report.total_blocks} "
+                f"max_block={report.block_size_max}; the fused kernel only "
+                "supports <=4096 elements per block.")
+        self.path = ("small" if (path_env == "small" or
+                                 (path_env == "auto" and self.small_eligible))
+                     else "large")
+        self.small_supported = False  # set true if the loaded DLL exports step_s
+        self.active_path = self.path
+
+        # gfirst: one block per group owns the group-d double-buffer write.
+        self.gfirst_t = torch.zeros(G, dtype=torch.int32, device=device)
+        first = {}
+        for e in entries:
+            gid = e["gid"]
+            if gid not in first:
+                first[gid] = e["block_off"]
+        for gid, v in first.items():
+            self.gfirst_t[gid] = int(v)
+        # Number of CTAs that touch each group in the one-pass group-RMS kernel.
+        self.group_cta_t = torch.zeros(G, dtype=torch.int32, device=device)
+        touched = [set() for _ in range(G)]
+        for ti, e in enumerate(entries):
+            touched[e["gid"]].add(ti % self.grid_count)
+        for gid, s in enumerate(touched):
+            self.group_cta_t[gid] = max(1, len(s))
+        self.counter_t = torch.zeros(G, dtype=torch.int32, device=device)
+        # For params with grad=None, point their grad ptr at a zero buffer so
+        # the kernel sees g=0 (no false update) instead of reading weights as
+        # gradients. Size covers the largest single param in this plan.
+        max_n = max(e["n"] for e in entries)
+        self._zero_grad_buf = torch.zeros(max_n, dtype=torch.float32, device=device)
+        self._init_hyper()
+
+    @staticmethod
+    def _block_count(p, block_min: int, ratio: float) -> int:
+        n = p.numel()
+        if p.dim() >= 2:
+            m, r = p.shape[-2], p.shape[-1]
+            return max(block_min, int(math.ceil(ratio * (m * r) / max(1, m + r))))
+        return max(block_min, n)
+
+    def _init_hyper(self):
+        h = self.hyper.cpu()
+        for gid, g in enumerate(self.opt.param_groups):
+            lr = float(g["lr"])
+            wd = float(g["weight_decay"])
+            a_g = max(0.0, min(1.0, 1.0 - lr * wd))
+            vals = [
+                lr, float(g["beta_o"]), float(g["beta_r"]),
+                float(g["eps"]), float(g["eps_c"]), float(g["d_safe"]),
+                a_g, float(g["rho"]), float(g["cap_max"]), float(g["t_min"]),
+                float(g["kappa"]), float(g["tau_s"]), float(g["tau_h"]),
+                float(g["delta_rate"]), float(g["threshold_max"]),
+                float(g["c_g"]), float(g["c_r"]), 1.0, float(g["eps_w"]),
+            ]
+            for j, v in enumerate(vals):
+                h[gid * _H_STRIDE + j] = v
+        self.hyper.copy_(h)
+
+    def refresh_hyper(self):
+        lr_vals = []
+        for g in self.opt.param_groups:
+            lr = float(g["lr"])
+            wd = float(g["weight_decay"])
+            lr_vals.extend([lr, max(0.0, min(1.0, 1.0 - lr * wd))])
+        t = torch.tensor(lr_vals, dtype=torch.float32, device=self.device)
+        idx = torch.arange(self.G, device=self.device) * _H_STRIDE
+        self.hyper.index_copy_(0, idx, t[0::2])
+        self.hyper.index_copy_(0, idx + 6, t[1::2])
+
+    def step(self, ext):
+        grads = []
+        for e in self.entries:
+            gp = e["p"].grad
+            # Zero buffer for missing grads: kernel reads g=0, no false update,
+            # and no NaN/weight-as-gradient contamination.
+            grads.append(gp.data_ptr() if gp is not None
+                         else self._zero_grad_buf.data_ptr())
+        gp_t = torch.tensor(grads, dtype=torch.int64, device=self.device)
+        self.ptrs_t[1::_I_STRIDE].copy_(gp_t)
+        self.refresh_hyper()
+        use_small = self.path == "small" and self.small_supported and ext.has_small
+        if use_small:
+            ext.step_s(self.ptrs_t.data_ptr(), self.idxs_t.data_ptr(),
+                       self.floats_t.data_ptr(), self.hyper.data_ptr(),
+                       self.rsum.data_ptr(), self.rcount.data_ptr(),
+                       self.rgroup.data_ptr(), self.d_opt.data_ptr(),
+                       self.d_raw.data_ptr(), self.d_opt_next.data_ptr(),
+                       self.d_raw_next.data_ptr(), self.gfirst_t.data_ptr(),
+                       self.diag.data_ptr(), self.counter_t.data_ptr(),
+                       self.group_cta_t.data_ptr(), self.count, self.G,
+                       self.total_blocks, int(self.diag_on))
+            # Commit double-buffered recurrence: next step reads the new d.
+            self.d_opt, self.d_opt_next = self.d_opt_next, self.d_opt
+            self.d_raw, self.d_raw_next = self.d_raw_next, self.d_raw
+            self.active_path = "small"
+        else:
+            ext.step(self.ptrs_t.data_ptr(), self.idxs_t.data_ptr(),
+                     self.floats_t.data_ptr(), self.hyper.data_ptr(),
+                     self.rsum.data_ptr(), self.rcount.data_ptr(),
+                     self.rgroup.data_ptr(), self.d_opt.data_ptr(),
+                     self.d_raw.data_ptr(), self.diag.data_ptr(), self.count,
+                     self.G, self.total_blocks, int(self.diag_on))
+            self.active_path = "large"

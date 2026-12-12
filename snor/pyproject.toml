@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "snor-runtime"
+version = "0.1.0"
+description = "SNOR — Native GPU Optimizer Runtime (Adafactor-compatible, HIP/CUDA)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.0"]
+
+[project.optional-dependencies]
+test = ["pytest>=7.0"]
+
+[tool.setuptools]
+packages = ["snor"]
+
+[tool.setuptools.package-data]
+snor = ["native/*.cpp", "native/*.cu", "native/*.def", "native/*.dll", "native/*.bat", "native/*.py"]

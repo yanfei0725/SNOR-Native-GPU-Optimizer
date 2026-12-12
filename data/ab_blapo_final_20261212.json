@@ -1,0 +1,51 @@
+{
+  "seed": 20261212,
+  "shape": [
+    2,
+    16,
+    9,
+    16,
+    16
+  ],
+  "steps": 8,
+  "warmup": 2,
+  "orders": {
+    "order1": {
+      "native": {
+        "arm": "native",
+        "median": 3.286,
+        "peak": 18.4123,
+        "loss_last": 0.4006,
+        "n": 7
+      },
+      "blapo": {
+        "arm": "blapo",
+        "median": 1.67,
+        "peak": 12.8932,
+        "loss_last": 0.4007,
+        "n": 7
+      }
+    },
+    "order2": {
+      "blapo": {
+        "arm": "blapo",
+        "median": 1.682,
+        "peak": 12.8876,
+        "loss_last": 0.4007,
+        "n": 7
+      },
+      "native": {
+        "arm": "native",
+        "median": 3.698,
+        "peak": 18.4284,
+        "loss_last": 0.4006,
+        "n": 7
+      }
+    }
+  },
+  "delta1_pct": -49.178,
+  "delta2_pct": -54.516,
+  "blapo_median": 1.676,
+  "native_median": 3.492,
+  "verdict": "BLAPO_FASTER"
+}
