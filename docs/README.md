@@ -40,6 +40,7 @@ opt = SNORAdafactor(model.parameters(), lr=1e-4, beta2_decay=-0.8,
 
 | 文件 | 内容 |
 |---|---|
+| `BLAPO_FORMULAS.md` | **完整公式参考（中英双语）**：逐步推导、每条改写背后的恒等式与实测误差 |
 | `SHARED_NUMERICAL_CONTRACT.md` | **唯一真值源**：公式、状态布局、容差、等价重排开关、未实现项 |
 | `CUDA_BACKEND_STATUS.md` | CUDA 侧交付状态与到 NV 机器后的验收顺序 |
 | `INCREMENTAL_NORM_ENGINE.md` | v5 INE 原理与实测 |

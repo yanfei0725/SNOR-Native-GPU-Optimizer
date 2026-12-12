@@ -11,6 +11,8 @@
 
 SNOR is a standalone, portable native GPU optimizer runtime. It is **not** an internal component of Sαkiko — it depends only on PyTorch plus a compiled HIP/CUDA backend and can be imported by any PyTorch training script. The whole project is <1 MB including prebuilt kernels.
 
+**Every formula this optimizer evaluates is written out in [`docs/BLAPO_FORMULAS.md`](docs/BLAPO_FORMULAS.md)** — bilingual, with the algebraic identity behind each rewrite and its measured error. If you want to know exactly what the kernel computes, read that file.
+
 ### Names (important)
 
 | Term | Meaning |
@@ -161,6 +163,8 @@ Two algebraic rearrangements were also landed behind compile-time switches (`SNO
 ## 中文
 
 SNOR 是一个独立、可移植的原生 GPU 优化器运行时。它**不是** Sαkiko 的内部组件——只依赖 PyTorch 加一个编译好的 HIP/CUDA 后端，可以被任何 PyTorch 训练脚本导入。整个项目含预编译 kernel 不到 1 MB。
+
+**这个优化器计算的每一条公式都写在 [`docs/BLAPO_FORMULAS.md`](docs/BLAPO_FORMULAS.md) 里**——中英双语，附每条改写背后的代数恒等式与实测误差。想知道 kernel 到底算了什么，看那份文件。
 
 ### 命名（重要）
 

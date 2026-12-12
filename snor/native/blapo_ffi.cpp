@@ -28,6 +28,38 @@ typedef unsigned long long u64;
 #ifndef SNOR_FUSED_LAMBDA
 #define SNOR_FUSED_LAMBDA 1
 #endif
+// SNOR_ALERT_XMUL: 告警判据 h=(v_raw+eps)/(v_opt+eps) > tau_h 改成交叉相乘
+//   v_raw+eps > tau_h*(v_opt+eps)。分母严格 >= eps > 0，实数下严格等价；
+//   每 block 省一次浮点除法。float 下非逐位等价（边界舍入），由 parity 覆盖。
+#ifndef SNOR_ALERT_XMUL
+#define SNOR_ALERT_XMUL 1
+#endif
+// SNOR_INE_EXCL: 当 gridDim.x == W 时，每个 (group, worker) 槽位只有唯一写入者，
+//   atomicAdd 降级为普通 store，且 reduce kernel 不再清零 partial（下一有效步
+//   全槽位覆盖）。不满足 gridDim.x == W 时运行时自动退回 atomicAdd + 清零。
+#ifndef SNOR_INE_EXCL
+#define SNOR_INE_EXCL 1
+#endif
+// SNOR_INE_TOUCHED: CTA 只对实际触及的 group 做 LDS 归约与同步，其余 group
+//   直接写 0（exclusive 模式）或跳过（atomic 模式）。省掉无效的 8 轮归约+sync。
+#ifndef SNOR_INE_TOUCHED
+#define SNOR_INE_TOUCHED 1
+#endif
+// SNOR_WD0: weight_decay == 0 的参数组（host 精确判定，写入 hyper[19]）
+//   跳过 a_g 乘法：w' = fma(-λ, g_c, w)。a_g 恰为 1.0f 时 w*1.0f 在 IEEE 下
+//   精确等于 w，故本改写**逐位等价**，不是近似。
+#ifndef SNOR_WD0
+#define SNOR_WD0 1
+#endif
+// SNOR_TRUST_SQ: Trust radius 平方域化。dcap = rho*max(rw, kappa*rg)，
+//   其中 rw = sqrt(max(rw2m+eps_w, 0))。令 A = max(rw2m+eps_w, kappa^2*rg^2)，
+//   则 dcap^2 = rho^2*A，判据 m_u <= dcap^2 可直接在平方域比较，
+//   非激活分支不再需要算 sqrt。激活分支用 rho*sqrt(A)。
+//   注意：比较从 (rho*max(rw,kappa*rg))^2 改成 rho^2*A，浮点舍入不同，
+//   边界 block 可能翻转，必须用 parity 量化。
+#ifndef SNOR_TRUST_SQ
+#define SNOR_TRUST_SQ 1
+#endif
 
 // Parameter tensor load/store by dtype code (0=fp32, 1=bf16, 2=fp16)
 __device__ __forceinline__ float b_load(const void* p, int i, int dtype) {
@@ -418,13 +450,28 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
                 float vhat = v_opt_n / fmaxf(d_new_o, d_safe);
                 float denom = vhat + eps;
                 float m_u = q_clip / (denom + eps_c);
+#if SNOR_TRUST_SQ
+                // A = max(rw2m + eps_w, kappa^2*rg^2) >= 0，dcap^2 = rho^2*A。
+                // 非激活分支因此不再需要独立的 sqrt（rw 只为 dcap 服务）。
+                float _A = fmaxf(rw2m + b_h(H, g, 18), kappa * kappa * rg * rg);
+                float _dcap2 = rho * rho * _A;
+                float c = (m_u <= _dcap2) ? 1.0f
+                                          : rho * sqrtf(_A) * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
+#else
                 float rw = sqrtf(fmaxf(rw2m + b_h(H, g, 18), 0.0f));
                 float dcap = rho * fmaxf(rw, kappa * rg);
                 float c = (m_u <= dcap * dcap) ? 1.0f
                                                : dcap * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
+#endif
                 c = fminf(c, cap_max);
+#if SNOR_ALERT_XMUL
+                float alert = (sat_m > tau_s &&
+                               v_raw_n + eps > tau_h * fmaxf(v_opt_n + eps, eps))
+                              ? 1.0f : 0.0f;
+#else
                 float h = (v_raw_n + eps) / fmaxf(v_opt_n + eps, eps);
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
+#endif
                 c *= s_alpha * (1.0f - 0.5f * alert);
                 cf[b * 2] = c;
                 cf[b * 2 + 1] = rsqrtf(fmaxf(denom + eps, 0.0f));
@@ -477,6 +524,9 @@ __global__ void blapo_update(const long long* I, const int* X, int count,
         __syncthreads();
         bool ok = (s_c >= 0.0f);
         float c = s_c, inv = s_inv, T = s_T, ag = s_ag;
+        #if SNOR_WD0
+        const bool wd0 = (b_h(H, g, 19) > 0.5f);   // host 精确判定 wd==0
+        #endif
         float step_scale = lr * c * inv;   // λ = η·c'·inv，循环外算一次
 
         float du = 0, w2 = 0;
@@ -489,10 +539,20 @@ __global__ void blapo_update(const long long* I, const int* X, int count,
                 if (ok) {
                     float gc = fminf(fmaxf(gv, -T), T);   // clipped grad: register
 #if SNOR_FUSED_LAMBDA
+                    #if SNOR_WD0
+                    if (wd0) nw = fmaf(-step_scale, gc, wv);
+                    else      nw = fmaf(-step_scale, gc, wv * ag);  // w' = a_g*w - λ*g_c
+                    #else
                     nw = fmaf(-step_scale, gc, wv * ag);  // w' = a_g*w - λ*g_c
+                    #endif
 #else
                     float u = gc * inv;                    // preconditioned: register
+                    #if SNOR_WD0
+                    if (wd0) nw = fmaf(-lr * c, u, wv);
+                    else      nw = fmaf(-lr * c, u, wv * ag);         // fused update, FP32
+                    #else
                     nw = fmaf(-lr * c, u, wv * ag);         // fused update, FP32
+                    #endif
 #endif
                     b_store(pp, i, nw, dtype);
                 }
@@ -664,13 +724,28 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
                 float vhat = v_opt_n / fmaxf(d_new_o, d_safe);
                 float denom = vhat + eps;
                 float m_u = q_clip / (denom + eps_c);
+#if SNOR_TRUST_SQ
+                // A = max(rw2m + eps_w, kappa^2*rg^2) >= 0，dcap^2 = rho^2*A。
+                // 非激活分支因此不再需要独立的 sqrt（rw 只为 dcap 服务）。
+                float _A = fmaxf(rw2m + b_h(H, g, 18), kappa * kappa * rg * rg);
+                float _dcap2 = rho * rho * _A;
+                float c = (m_u <= _dcap2) ? 1.0f
+                                          : rho * sqrtf(_A) * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
+#else
                 float rw = sqrtf(fmaxf(rw2m + b_h(H, g, 18), 0.0f));
                 float dcap = rho * fmaxf(rw, kappa * rg);
                 float c = (m_u <= dcap * dcap) ? 1.0f
                                                : dcap * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
+#endif
                 c = fminf(c, cap_max);
+#if SNOR_ALERT_XMUL
+                float alert = (sat_m > tau_s &&
+                               v_raw_n + eps > tau_h * fmaxf(v_opt_n + eps, eps))
+                              ? 1.0f : 0.0f;
+#else
                 float h = (v_raw_n + eps) / fmaxf(v_opt_n + eps, eps);
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
+#endif
                 c *= s_alpha * (1.0f - 0.5f * alert);
                 cf[b * 2] = c;
                 cf[b * 2 + 1] = rsqrtf(fmaxf(denom + eps, 0.0f));
@@ -690,16 +765,31 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
         float du = 0.0f, w2sum = 0.0f;
         if (s_c >= 0.0f) {
             float c = s_c, inv = s_inv, ag = s_ag;
+            #if SNOR_WD0
+            const bool wd0 = (b_h(H, g, 19) > 0.5f);   // host 精确判定 wd==0
+            #endif
             float step_scale = lr * c * inv;   // λ = η·c'·inv
             for (int j = tid; j < k; j += 256) {
                 int i = start + j;
                 if (i < n) {
                     float wv = sw[j];
 #if SNOR_FUSED_LAMBDA
-                    float nw = fmaf(-step_scale, sg[j], wv * ag);
+                    float nw;
+                    #if SNOR_WD0
+                    if (wd0) nw = fmaf(-step_scale, sg[j], wv);
+                    else      nw = fmaf(-step_scale, sg[j], wv * ag);
+                    #else
+                    nw = fmaf(-step_scale, sg[j], wv * ag);
+                    #endif
 #else
                     float u = sg[j] * inv;
-                    float nw = fmaf(-lr * c, u, wv * ag);
+                    float nw;
+                    #if SNOR_WD0
+                    if (wd0) nw = fmaf(-lr * c, u, wv);
+                    else      nw = fmaf(-lr * c, u, wv * ag);
+                    #else
+                    nw = fmaf(-lr * c, u, wv * ag);
+                    #endif
 #endif
                     b_store(pp, i, nw, dtype);
                     if (diag_on) { float d = nw - wv; du += d * d; w2sum += wv * wv; }
@@ -865,7 +955,7 @@ BLAPO_API void snor_blapo_ine_init_tiled(u64 I, u64 X, u64 TD_ptr,
 // resident, then one per-group CTA reduction + atomicAdd into S_partial.
 __global__ void blapo_update_ine(const long long* I, const int* X, int count,
                                  const float* H, void* diag, int diag_on,
-                                 int total_blocks, float* S_partial, int W) {
+                                 int total_blocks, float* S_partial, int W, int G) {
     __shared__ float sm_du[256], sm_w2[256], sm_p[256];
     __shared__ float s_c, s_inv, s_T, s_ag;
     if (g_blapo_gfinite == 0) return;   // global finite gate
@@ -874,6 +964,13 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
     float tacc[8];
 #pragma unroll
     for (int q = 0; q < 8; ++q) tacc[q] = 0.0f;
+#if SNOR_INE_TOUCHED
+    unsigned touched = 0u;   // 位图：本 CTA 实际写过的 group（逐 block 统一）
+#endif
+#if SNOR_INE_EXCL
+    // 独占槽位前提：gridDim.x == W。不满足则运行时退回 atomicAdd + 清零。
+    const bool excl = (gridDim.x == W);
+#endif
     for (int b = wid; b < total_blocks; b += gridDim.x) {
         int t = b_owner(X, count, 4, b);
         int local = b - b_x(X, t, 4);
@@ -881,6 +978,9 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
         int k = b_x(X, t, 2);
         int dtype = b_x(X, t, 1);
         int g = b_x(X, t, 5);
+#if SNOR_INE_TOUCHED
+        if (g >= 0 && g < 8) touched |= (1u << g);   // 逐 block 统一，全 CTA 一致
+#endif
         int start = local * k;
         void* gp = (void*)b_i(I, t, 1);
         void* pp = (void*)b_i(I, t, 0);
@@ -896,6 +996,9 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
         __syncthreads();
         bool ok = (s_c >= 0.0f);
         float c = s_c, inv = s_inv, T = s_T, ag = s_ag;
+        #if SNOR_WD0
+        const bool wd0 = (b_h(H, g, 19) > 0.5f);   // host 精确判定 wd==0
+        #endif
         float step_scale = lr * c * inv;   // λ = η·c'·inv，循环外算一次
 
         float du = 0, w2 = 0;
@@ -908,10 +1011,20 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
                 if (ok) {
                     float gc = fminf(fmaxf(gv, -T), T);
 #if SNOR_FUSED_LAMBDA
+                    #if SNOR_WD0
+                    if (wd0) nw = fmaf(-step_scale, gc, wv);
+                    else      nw = fmaf(-step_scale, gc, wv * ag);
+                    #else
                     nw = fmaf(-step_scale, gc, wv * ag);
+                    #endif
 #else
                     float u = gc * inv;
+                    #if SNOR_WD0
+                    if (wd0) nw = fmaf(-lr * c, u, wv);
+                    else      nw = fmaf(-lr * c, u, wv * ag);   // fused update, FP32
+                    #else
                     nw = fmaf(-lr * c, u, wv * ag);   // fused update, FP32
+                    #endif
 #endif
                     b_store(pp, i, nw, dtype);        // actual write-back
                 }
@@ -936,9 +1049,28 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
         __syncthreads();
     }
     // level-1 reduction: per-CTA per-group partial -> bounded S_partial.
-    for (int g = 0; g < 8; ++g) {
+    // 上界必须是 min(8, G)：exclusive 模式会无条件覆盖槽位，写成 8 会越界
+    // 覆盖 arena 中 S_partial 之后的张量（实测导致 rgroup 变 NaN）。
+    const int gn = (G < 8) ? G : 8;
+    for (int g = 0; g < gn; ++g) {
+#if SNOR_INE_TOUCHED
+        if (!(touched & (1u << g))) {
+#if SNOR_INE_EXCL
+            // 独占模式必须覆盖全槽位：未触及的 group 直接写 0，免归约免同步。
+            if (excl && tid == 0) S_partial[g * W + wid] = 0.0f;
+#endif
+            continue;
+        }
+#endif
         float s = b_block_sum(tacc[g], sm_p, tid);
+#if SNOR_INE_EXCL
+        if (tid == 0) {
+            if (excl) S_partial[g * W + wid] = s;          // 唯一写入者
+            else if (s != 0.0f) atomicAdd(&S_partial[g * W + wid], s);
+        }
+#else
         if (tid == 0 && s != 0.0f) atomicAdd(&S_partial[g * W + wid], s);
+#endif
         __syncthreads();
     }
 }
@@ -976,10 +1108,20 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
     float tacc[8];
 #pragma unroll
     for (int q = 0; q < 8; ++q) tacc[q] = 0.0f;
+#if SNOR_INE_TOUCHED
+    unsigned touched = 0u;   // 位图：本 CTA 实际写过的 group（逐 block 统一）
+#endif
+#if SNOR_INE_EXCL
+    // 独占槽位前提：gridDim.x == W。不满足则运行时退回 atomicAdd + 清零。
+    const bool excl = (gridDim.x == W);
+#endif
     for (int b = wid; b < total_blocks; b += gridDim.x) {
         int t = b_owner(X, count, 4, b);
         int local = b - b_x(X, t, 4);
         int n = b_x(X, t, 0), dtype = b_x(X, t, 1), k = b_x(X, t, 2), g = b_x(X, t, 5);
+#if SNOR_INE_TOUCHED
+        if (g >= 0 && g < 8) touched |= (1u << g);   // 逐 block 统一，全 CTA 一致
+#endif
         int start = local * k, cnt = min(k, n - start);
         if (k > 4096) continue;
         void* gp = (void*)b_i(I, t, 1);
@@ -1064,13 +1206,28 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                 float vhat = v_opt_n / fmaxf(d_new_o, d_safe);
                 float denom = vhat + eps;
                 float m_u = q_clip / (denom + eps_c);
+#if SNOR_TRUST_SQ
+                // A = max(rw2m + eps_w, kappa^2*rg^2) >= 0，dcap^2 = rho^2*A。
+                // 非激活分支因此不再需要独立的 sqrt（rw 只为 dcap 服务）。
+                float _A = fmaxf(rw2m + b_h(H, g, 18), kappa * kappa * rg * rg);
+                float _dcap2 = rho * rho * _A;
+                float c = (m_u <= _dcap2) ? 1.0f
+                                          : rho * sqrtf(_A) * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
+#else
                 float rw = sqrtf(fmaxf(rw2m + b_h(H, g, 18), 0.0f));
                 float dcap = rho * fmaxf(rw, kappa * rg);
                 float c = (m_u <= dcap * dcap) ? 1.0f
                                                : dcap * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
+#endif
                 c = fminf(c, cap_max);
+#if SNOR_ALERT_XMUL
+                float alert = (sat_m > tau_s &&
+                               v_raw_n + eps > tau_h * fmaxf(v_opt_n + eps, eps))
+                              ? 1.0f : 0.0f;
+#else
                 float h = (v_raw_n + eps) / fmaxf(v_opt_n + eps, eps);
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
+#endif
                 c *= s_alpha * (1.0f - 0.5f * alert);
                 cf[b * 2] = c; cf[b * 2 + 1] = rsqrtf(fmaxf(denom + eps, 0.0f));
                 vo[b] = v_opt_n; bstore_bf(vr, b, v_raw_n); tp[b] = T;
@@ -1086,6 +1243,9 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
         float du = 0.0f, w2sum = 0.0f;
         if (s_c >= 0.0f) {
             float c = s_c, inv = s_inv, ag = s_ag;
+            #if SNOR_WD0
+            const bool wd0 = (b_h(H, g, 19) > 0.5f);   // host 精确判定 wd==0
+            #endif
             float step_scale = lr * c * inv;   // λ = η·c'·inv
             for (int j = tid; j < k; j += 256) {
                 int i = start + j;
@@ -1097,7 +1257,13 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                     float nw = fmaf(-step_scale, gc, wv * ag);
 #else
                     float u = gc * inv;
-                    float nw = fmaf(-lr * c, u, wv * ag);
+                    float nw;
+                    #if SNOR_WD0
+                    if (wd0) nw = fmaf(-lr * c, u, wv);
+                    else      nw = fmaf(-lr * c, u, wv * ag);
+                    #else
+                    nw = fmaf(-lr * c, u, wv * ag);
+                    #endif
 #endif
                     b_store(pp, i, nw, dtype);
                     float nws = b_stored(nw, dtype);   // ROUNDED stored value
@@ -1131,9 +1297,25 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
         }
         __syncthreads();
     }
-    for (int g = 0; g < 8; ++g) {
+    const int gn = (G < 8) ? G : 8;
+    for (int g = 0; g < gn; ++g) {
+#if SNOR_INE_TOUCHED
+        if (!(touched & (1u << g))) {
+#if SNOR_INE_EXCL
+            if (excl && tid == 0) S_partial[g * W + wid] = 0.0f;
+#endif
+            continue;
+        }
+#endif
         float s = b_block_sum(tacc[g], sm[0], tid);
+#if SNOR_INE_EXCL
+        if (tid == 0) {
+            if (excl) S_partial[g * W + wid] = s;
+            else if (s != 0.0f) atomicAdd(&S_partial[g * W + wid], s);
+        }
+#else
         if (tid == 0 && s != 0.0f) atomicAdd(&S_partial[g * W + wid], s);
+#endif
         __syncthreads();
     }
 }
@@ -1161,9 +1343,11 @@ static inline void launch_s_fused_ine(bool lowlds, const long long* Iptr,
 
 // Level-2 reduction: G CTAs, one per group; sums W bounded partials, writes
 // S_group[g] and r_g = sqrt(S_g/N_g + eps_w), then clears S_partial for next step.
+// excl=1: 上游 update kernel 用独占 store 覆盖了 [0,W) 全部槽位，
+//   下一有效步必然全覆盖，因此不需要清零（省掉 G*W 次全局写）。
 __global__ void blapo_ine_reduce(float* S_partial, const float* rcount,
                                  const float* H, float* S_group, float* rgroup,
-                                 int W) {
+                                 int W, int excl) {
     if (g_blapo_gfinite == 0) return;   // skip whole step: keep cached S_g
     __shared__ float sm[256];
     int g = blockIdx.x;
@@ -1182,6 +1366,9 @@ __global__ void blapo_ine_reduce(float* S_partial, const float* rcount,
         float mean = total / fmaxf(rcount[g], 1.0f);
         rgroup[g] = sqrtf(fmaxf(mean + b_h(H, g, 18), 0.0f));
     }
+#if SNOR_INE_EXCL
+    if (excl) return;                  // 独占写入：无需清零
+#endif
     for (int w = tid; w < W; w += 256) S_partial[g * W + w] = 0.0f;
 }
 
@@ -1213,10 +1400,12 @@ BLAPO_API void snor_blapo_step_ine(u64 I, u64 X, u64 H_ptr, u64 S_partial_ptr,
     prof_kernel_end(1);
     prof_kernel_begin(2);
     blapo_update_ine<<<blapo_grid(total_blocks), 256, 0, 0>>>(
-        Iptr, Xptr, count, Hf, diag, diag_on, total_blocks, Sp, W);
+        Iptr, Xptr, count, Hf, diag, diag_on, total_blocks, Sp, W, G);
     prof_kernel_end(2);
     prof_kernel_begin(3);
-    blapo_ine_reduce<<<G, 256, 0, 0>>>(Sp, rcount, Hf, Sg, rg, W);
+    // 独占槽位仅在 gridDim.x == W 时成立（= blapo_grid(total_blocks) == W）。
+    int _excl = (blapo_grid(total_blocks) == W) ? 1 : 0;
+    blapo_ine_reduce<<<G, 256, 0, 0>>>(Sp, rcount, Hf, Sg, rg, W, _excl);
     prof_kernel_end(3);
     prof_end();
 }
@@ -1248,7 +1437,9 @@ BLAPO_API void snor_blapo_step_s_ine(u64 I, u64 X, u64 H_ptr, u64 S_partial_ptr,
                        dop_next, drw_next, gf, diag, diag_on, total_blocks, Sp, W, G);
     prof_kernel_end(0);
     prof_kernel_begin(1);
-    blapo_ine_reduce<<<G, 256, 0, 0>>>(Sp, rcount, Hf, Sg, rg, W);
+    // 独占槽位仅在 gridDim.x == W 时成立（= blapo_grid(total_blocks) == W）。
+    int _excl = (blapo_grid(total_blocks) == W) ? 1 : 0;
+    blapo_ine_reduce<<<G, 256, 0, 0>>>(Sp, rcount, Hf, Sg, rg, W, _excl);
     prof_kernel_end(1);
     prof_end();
 }
@@ -1276,5 +1467,7 @@ BLAPO_API void snor_blapo_step_s_ine_lowlds(u64 I, u64 X, u64 H_ptr, u64 S_parti
     gf_begin(Iptr, Xptr, count);
     launch_s_fused_ine(true, Iptr, Xptr, count, Hf, rg, dop, drw,
                        dop_next, drw_next, gf, diag, diag_on, total_blocks, Sp, W, G);
-    blapo_ine_reduce<<<G, 256, 0, 0>>>(Sp, rcount, Hf, Sg, rg, W);
+    // 独占槽位仅在 gridDim.x == W 时成立（= blapo_grid(total_blocks) == W）。
+    int _excl = (blapo_grid(total_blocks) == W) ? 1 : 0;
+    blapo_ine_reduce<<<G, 256, 0, 0>>>(Sp, rcount, Hf, Sg, rg, W, _excl);
 }

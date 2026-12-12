@@ -425,6 +425,9 @@ class NativeBlapoPlan:
                 float(g["kappa"]), float(g["tau_s"]), float(g["tau_h"]),
                 float(g["delta_rate"]), float(g["threshold_max"]),
                 float(g["c_g"]), float(g["c_r"]), 1.0, float(g["eps_w"]),
+                # slot 19: wd == 0 的精确标志（供 kernel 跳过 a_g 乘法）。
+                # 只认严格等于 0，绝不把"很小的 wd"当零。
+                1.0 if wd == 0.0 else 0.0,
             ]
             for j, v in enumerate(vals):
                 h[gid * _H_STRIDE + j] = v
@@ -432,14 +435,19 @@ class NativeBlapoPlan:
 
     def refresh_hyper(self):
         lr_vals = []
+        wd0_vals = []
         for g in self.opt.param_groups:
             lr = float(g["lr"])
             wd = float(g["weight_decay"])
             lr_vals.extend([lr, max(0.0, min(1.0, 1.0 - lr * wd))])
+            wd0_vals.append(1.0 if wd == 0.0 else 0.0)
         t = torch.tensor(lr_vals, dtype=torch.float32, device=self.device)
         idx = torch.arange(self.G, device=self.device) * _H_STRIDE
         self.hyper.index_copy_(0, idx, t[0::2])
         self.hyper.index_copy_(0, idx + 6, t[1::2])
+        self.hyper.index_copy_(0, idx + 19,
+                               torch.tensor(wd0_vals, dtype=torch.float32,
+                                            device=self.device))
 
     def recalib(self, ext):
         """Full re-calibration of the cached group norm S_g from live weights.
