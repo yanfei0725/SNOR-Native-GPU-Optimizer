@@ -10,3 +10,7 @@ EXPORTS
   snor_blapo_ine_init
   snor_blapo_step_ine
   snor_blapo_step_s_ine
+  snor_blapo_ine_init_tiled
+  snor_blapo_step_s_ine_lowlds
+  snor_blapo_set_global_finite
+  snor_blapo_finite_or

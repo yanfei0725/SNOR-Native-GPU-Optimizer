@@ -1,0 +1,111 @@
+[ERROR] amdgpu-arch not found.
+[INE-FULL] double order: armA first, armB second, then reversed
+[nextgen] teacher_pack={'enabled': False, 'packs': 0, 'window': 2000, 'fsq_target_forbidden': True} full={'enabled': False, 'packs': 0, 'cache': {'hits': 0, 'misses': 0, 'size': 0, 'key': ('URSA-0.6B-FSQ320', 'utr-v2')}, 'exit': {'n': 0, 'independent': False, 'mean': 0.0}, 'fsq_target_forbidden': True, 'four_adapters': True}
+[nextgen] pra={'stage': 'structure', 'step': 0, 'terminated': False, 'reason': '', 'struct_weight': 1.0, 'rel_weight': 0.0}
+[nextgen] world_obj=True p2_active=True
+[nextgen] optimizer=BLAPO(SGAO-R4 calibrated, groups=attention,output,ffn,norm,aux,generic)
+[blapo-native] eager plan ready: blocks=2286096 groups=6 path=large buffers_resident=1 warmup=1 init=726.7ms
+[nextgen] optimizer-stream-overlap=ON (event ordered)
+[step 0] loss=0.6678 dt=6.708s peak=12.86GB | fb=5.86 clip=0.29 step=0.32 ema=0.23 | pra=structure
+[step 1] loss=0.5690 dt=1.619s peak=12.86GB | fb=0.77 clip=0.03 step=0.57 ema=0.22 | pra=structure
+[step 2] loss=0.5380 dt=1.848s peak=12.86GB | fb=0.98 clip=0.04 step=0.59 ema=0.23 | pra=structure
+[step 3] loss=0.5598 dt=1.694s peak=12.86GB | fb=0.85 clip=0.04 step=0.56 ema=0.23 | pra=structure
+[step 4] loss=0.5429 dt=1.720s peak=12.86GB | fb=0.84 clip=0.04 step=0.60 ema=0.22 | pra=structure
+[step 5] loss=0.5472 dt=1.630s peak=12.86GB | fb=0.74 clip=0.03 step=0.61 ema=0.23 | pra=structure
+[step 6] loss=0.8673 dt=1.734s peak=12.86GB | fb=0.90 clip=0.04 step=0.57 ema=0.22 | pra=structure
+[step 7] loss=0.5729 dt=1.633s peak=12.86GB | fb=0.75 clip=0.04 step=0.61 ema=0.23 | pra=structure
+[step 8] loss=0.4007 dt=1.673s peak=12.86GB | fb=0.80 clip=0.03 step=0.59 ema=0.23 | pra=structure
+[step 9] loss=0.2475 dt=1.577s peak=12.86GB | fb=0.81 clip=0.03 step=0.49 ema=0.22 | pra=structure
+[step 10] loss=0.4635 dt=1.690s peak=12.86GB | fb=0.82 clip=0.03 step=0.60 ema=0.22 | pra=structure
+[step 11] loss=0.6447 dt=1.603s peak=12.86GB | fb=0.76 clip=0.03 step=0.58 ema=0.22 | pra=structure
+[step 12] loss=0.2475 dt=1.735s peak=12.86GB | fb=0.90 clip=0.03 step=0.56 ema=0.22 | pra=structure
+[step 13] loss=0.5240 dt=1.619s peak=12.86GB | fb=0.73 clip=0.03 step=0.62 ema=0.23 | pra=structure
+[step 14] loss=0.2475 dt=1.694s peak=12.86GB | fb=0.82 clip=0.03 step=0.60 ema=0.22 | pra=structure
+[step 15] loss=0.5174 dt=1.617s peak=12.86GB | fb=0.80 clip=0.04 step=0.55 ema=0.23 | pra=structure
+[step 16] loss=0.5575 dt=1.616s peak=12.86GB | fb=0.73 clip=0.11 step=0.53 ema=0.22 | pra=structure
+[step 17] loss=0.5546 dt=1.613s peak=12.86GB | fb=0.75 clip=0.03 step=0.59 ema=0.23 | pra=structure
+[nextgen] params=3,490,451,583 (3.490B)
+[nextgen] step_median=1.653s min=1.577s n=16 peak_max=12.86GB
+[INE-FULL] o1 v4  median=1.673s peak=12.8617GB n=15
+[nextgen] teacher_pack={'enabled': False, 'packs': 0, 'window': 2000, 'fsq_target_forbidden': True} full={'enabled': False, 'packs': 0, 'cache': {'hits': 0, 'misses': 0, 'size': 0, 'key': ('URSA-0.6B-FSQ320', 'utr-v2')}, 'exit': {'n': 0, 'independent': False, 'mean': 0.0}, 'fsq_target_forbidden': True, 'four_adapters': True}
+[nextgen] pra={'stage': 'structure', 'step': 0, 'terminated': False, 'reason': '', 'struct_weight': 1.0, 'rel_weight': 0.0}
+[nextgen] world_obj=True p2_active=True
+[nextgen] optimizer=BLAPO(SGAO-R4 calibrated, groups=attention,output,ffn,norm,aux,generic)
+[blapo-native] eager plan ready: blocks=2286096 groups=6 path=large buffers_resident=1 warmup=1 init=33.2ms
+[nextgen] optimizer-stream-overlap=ON (event ordered)
+[step 0] loss=0.6678 dt=1.619s peak=12.86GB | fb=0.78 clip=0.04 step=0.61 ema=0.19 | pra=structure
+[step 1] loss=0.5690 dt=1.576s peak=12.86GB | fb=0.73 clip=0.04 step=0.61 ema=0.19 | pra=structure
+[step 2] loss=0.5380 dt=1.609s peak=12.86GB | fb=0.81 clip=0.04 step=0.55 ema=0.18 | pra=structure
+[step 3] loss=0.5598 dt=1.578s peak=12.86GB | fb=0.74 clip=0.03 step=0.62 ema=0.19 | pra=structure
+[step 4] loss=0.5429 dt=1.665s peak=12.86GB | fb=0.81 clip=0.03 step=0.62 ema=0.18 | pra=structure
+[step 5] loss=0.5472 dt=1.571s peak=12.86GB | fb=0.72 clip=0.03 step=0.63 ema=0.18 | pra=structure
+[step 6] loss=0.8673 dt=1.670s peak=12.86GB | fb=0.84 clip=0.03 step=0.61 ema=0.18 | pra=structure
+[step 7] loss=0.5729 dt=1.585s peak=12.86GB | fb=0.73 clip=0.04 step=0.61 ema=0.18 | pra=structure
+[step 8] loss=0.4007 dt=1.677s peak=12.86GB | fb=0.81 clip=0.03 step=0.64 ema=0.17 | pra=structure
+[step 9] loss=0.2475 dt=1.605s peak=12.86GB | fb=0.75 clip=0.04 step=0.62 ema=0.18 | pra=structure
+[step 10] loss=0.4635 dt=1.582s peak=12.86GB | fb=0.73 clip=0.11 step=0.53 ema=0.19 | pra=structure
+[step 11] loss=0.6447 dt=1.590s peak=12.86GB | fb=0.75 clip=0.04 step=0.61 ema=0.18 | pra=structure
+[step 12] loss=0.2475 dt=1.640s peak=12.86GB | fb=0.81 clip=0.03 step=0.61 ema=0.18 | pra=structure
+[step 13] loss=0.5240 dt=1.582s peak=12.86GB | fb=0.75 clip=0.03 step=0.60 ema=0.19 | pra=structure
+[step 14] loss=0.2475 dt=1.669s peak=12.86GB | fb=0.83 clip=0.04 step=0.60 ema=0.19 | pra=structure
+[step 15] loss=0.5174 dt=1.598s peak=12.86GB | fb=0.76 clip=0.03 step=0.60 ema=0.17 | pra=structure
+[step 16] loss=0.5575 dt=1.675s peak=12.86GB | fb=0.83 clip=0.04 step=0.61 ema=0.19 | pra=structure
+[step 17] loss=0.5546 dt=1.590s peak=12.86GB | fb=0.76 clip=0.03 step=0.59 ema=0.18 | pra=structure
+[nextgen] params=3,490,451,583 (3.490B)
+[nextgen] step_median=1.602s min=1.571s n=16 peak_max=12.86GB
+[INE-FULL] o1 ine median=1.605s peak=12.8631GB n=15
+[nextgen] teacher_pack={'enabled': False, 'packs': 0, 'window': 2000, 'fsq_target_forbidden': True} full={'enabled': False, 'packs': 0, 'cache': {'hits': 0, 'misses': 0, 'size': 0, 'key': ('URSA-0.6B-FSQ320', 'utr-v2')}, 'exit': {'n': 0, 'independent': False, 'mean': 0.0}, 'fsq_target_forbidden': True, 'four_adapters': True}
+[nextgen] pra={'stage': 'structure', 'step': 0, 'terminated': False, 'reason': '', 'struct_weight': 1.0, 'rel_weight': 0.0}
+[nextgen] world_obj=True p2_active=True
+[nextgen] optimizer=BLAPO(SGAO-R4 calibrated, groups=attention,output,ffn,norm,aux,generic)
+[blapo-native] eager plan ready: blocks=2286096 groups=6 path=large buffers_resident=1 warmup=1 init=35.3ms
+[nextgen] optimizer-stream-overlap=ON (event ordered)
+[step 0] loss=0.6678 dt=1.645s peak=12.86GB | fb=0.79 clip=0.04 step=0.61 ema=0.21 | pra=structure
+[step 1] loss=0.5690 dt=1.563s peak=12.85GB | fb=0.74 clip=0.04 step=0.59 ema=0.18 | pra=structure
+[step 2] loss=0.5380 dt=1.684s peak=12.86GB | fb=0.85 clip=0.04 step=0.62 ema=0.18 | pra=structure
+[step 3] loss=0.5598 dt=1.576s peak=12.86GB | fb=0.71 clip=0.04 step=0.62 ema=0.19 | pra=structure
+[step 4] loss=0.5429 dt=1.562s peak=12.86GB | fb=0.70 clip=0.11 step=0.56 ema=0.18 | pra=structure
+[step 5] loss=0.5472 dt=1.570s peak=12.86GB | fb=0.73 clip=0.03 step=0.62 ema=0.17 | pra=structure
+[step 6] loss=0.8673 dt=1.678s peak=12.86GB | fb=0.82 clip=0.04 step=0.63 ema=0.19 | pra=structure
+[step 7] loss=0.5729 dt=1.579s peak=12.86GB | fb=0.72 clip=0.03 step=0.62 ema=0.18 | pra=structure
+[step 8] loss=0.4007 dt=1.661s peak=12.86GB | fb=0.80 clip=0.04 step=0.63 ema=0.18 | pra=structure
+[step 9] loss=0.2475 dt=1.552s peak=12.86GB | fb=0.70 clip=0.03 step=0.63 ema=0.18 | pra=structure
+[step 10] loss=0.4635 dt=1.694s peak=12.86GB | fb=0.84 clip=0.03 step=0.62 ema=0.18 | pra=structure
+[step 11] loss=0.6447 dt=1.577s peak=12.86GB | fb=0.73 clip=0.03 step=0.62 ema=0.18 | pra=structure
+[step 12] loss=0.2475 dt=1.641s peak=12.86GB | fb=0.81 clip=0.04 step=0.62 ema=0.18 | pra=structure
+[step 13] loss=0.5240 dt=1.564s peak=12.86GB | fb=0.73 clip=0.04 step=0.61 ema=0.18 | pra=structure
+[step 14] loss=0.2475 dt=1.650s peak=12.85GB | fb=0.81 clip=0.04 step=0.62 ema=0.18 | pra=structure
+[step 15] loss=0.5174 dt=1.595s peak=12.85GB | fb=0.77 clip=0.04 step=0.60 ema=0.18 | pra=structure
+[step 16] loss=0.5575 dt=1.671s peak=12.86GB | fb=0.85 clip=0.04 step=0.60 ema=0.17 | pra=structure
+[step 17] loss=0.5546 dt=1.588s peak=12.86GB | fb=0.76 clip=0.04 step=0.59 ema=0.19 | pra=structure
+[nextgen] params=3,490,451,583 (3.490B)
+[nextgen] step_median=1.591s min=1.552s n=16 peak_max=12.86GB
+[INE-FULL] o2 ine median=1.595s peak=12.8592GB n=15
+[nextgen] teacher_pack={'enabled': False, 'packs': 0, 'window': 2000, 'fsq_target_forbidden': True} full={'enabled': False, 'packs': 0, 'cache': {'hits': 0, 'misses': 0, 'size': 0, 'key': ('URSA-0.6B-FSQ320', 'utr-v2')}, 'exit': {'n': 0, 'independent': False, 'mean': 0.0}, 'fsq_target_forbidden': True, 'four_adapters': True}
+[nextgen] pra={'stage': 'structure', 'step': 0, 'terminated': False, 'reason': '', 'struct_weight': 1.0, 'rel_weight': 0.0}
+[nextgen] world_obj=True p2_active=True
+[nextgen] optimizer=BLAPO(SGAO-R4 calibrated, groups=attention,output,ffn,norm,aux,generic)
+[blapo-native] eager plan ready: blocks=2286096 groups=6 path=large buffers_resident=1 warmup=1 init=35.1ms
+[nextgen] optimizer-stream-overlap=ON (event ordered)
+[step 0] loss=0.6678 dt=1.646s peak=12.85GB | fb=0.80 clip=0.03 step=0.59 ema=0.23 | pra=structure
+[step 1] loss=0.5690 dt=1.630s peak=12.85GB | fb=0.77 clip=0.04 step=0.60 ema=0.22 | pra=structure
+[step 2] loss=0.5380 dt=1.683s peak=12.85GB | fb=0.79 clip=0.04 step=0.62 ema=0.22 | pra=structure
+[step 3] loss=0.5598 dt=1.635s peak=12.85GB | fb=0.77 clip=0.04 step=0.59 ema=0.23 | pra=structure
+[step 4] loss=0.5429 dt=1.692s peak=12.85GB | fb=0.82 clip=0.04 step=0.60 ema=0.22 | pra=structure
+[step 5] loss=0.5472 dt=1.646s peak=12.85GB | fb=0.75 clip=0.04 step=0.61 ema=0.23 | pra=structure
+[step 6] loss=0.8673 dt=1.696s peak=12.85GB | fb=0.79 clip=0.04 step=0.63 ema=0.23 | pra=structure
+[step 7] loss=0.5729 dt=1.644s peak=12.85GB | fb=0.74 clip=0.04 step=0.63 ema=0.23 | pra=structure
+[step 8] loss=0.4007 dt=1.696s peak=12.85GB | fb=0.80 clip=0.04 step=0.63 ema=0.22 | pra=structure
+[step 9] loss=0.2475 dt=1.638s peak=12.85GB | fb=0.75 clip=0.04 step=0.62 ema=0.22 | pra=structure
+[step 10] loss=0.4635 dt=1.733s peak=12.85GB | fb=0.85 clip=0.04 step=0.61 ema=0.23 | pra=structure
+[step 11] loss=0.6447 dt=1.661s peak=12.85GB | fb=0.75 clip=0.03 step=0.64 ema=0.24 | pra=structure
+[step 12] loss=0.2475 dt=1.630s peak=12.85GB | fb=0.88 clip=0.04 step=0.46 ema=0.23 | pra=structure
+[step 13] loss=0.5240 dt=1.634s peak=12.85GB | fb=0.76 clip=0.04 step=0.61 ema=0.22 | pra=structure
+[step 14] loss=0.2475 dt=1.783s peak=12.85GB | fb=0.88 clip=0.04 step=0.62 ema=0.22 | pra=structure
+[step 15] loss=0.5174 dt=1.641s peak=12.85GB | fb=0.76 clip=0.04 step=0.61 ema=0.22 | pra=structure
+[step 16] loss=0.5575 dt=1.711s peak=12.85GB | fb=0.84 clip=0.04 step=0.60 ema=0.22 | pra=structure
+[step 17] loss=0.5546 dt=1.648s peak=12.85GB | fb=0.76 clip=0.03 step=0.62 ema=0.23 | pra=structure
+[nextgen] params=3,490,451,583 (3.490B)
+[nextgen] step_median=1.654s min=1.630s n=16 peak_max=12.85GB
+[INE-FULL] o2 v4  median=1.661s peak=12.8529GB n=15
+[INE-FULL] v4=1.667s ine=1.6s delta=-4.02% loss_max=0.000000 verdict=INE_NO_REGRESSION

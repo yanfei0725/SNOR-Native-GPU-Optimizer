@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 480" font-family="Segoe UI, Arial, sans-serif">
+<rect width="1000" height="480" fill="#ffffff"/>
+<text x="500" y="42" text-anchor="middle" font-size="22" font-weight="bold" fill="#1a1a1a">Full width 3.49B: INE keeps the ~2x advantage</text>
+<text x="500" y="70" text-anchor="middle" font-size="13" fill="#555">16 steps, double order, shape (2,16,9,16,16), loss diff 0.0, peak 12.86GB both</text>
+<line x1="300.0" y1="140" x2="300.0" y2="336" stroke="#e5e5e5" stroke-width="1"/>
+<text x="300.0" y="358" text-anchor="middle" font-size="11" fill="#666">0.00</text>
+<line x1="450.0" y1="140" x2="450.0" y2="336" stroke="#e5e5e5" stroke-width="1"/>
+<text x="450.0" y="358" text-anchor="middle" font-size="11" fill="#666">1.00</text>
+<line x1="600.0" y1="140" x2="600.0" y2="336" stroke="#e5e5e5" stroke-width="1"/>
+<text x="600.0" y="358" text-anchor="middle" font-size="11" fill="#666">2.00</text>
+<line x1="750.0" y1="140" x2="750.0" y2="336" stroke="#e5e5e5" stroke-width="1"/>
+<text x="750.0" y="358" text-anchor="middle" font-size="11" fill="#666">3.00</text>
+<line x1="900.0" y1="140" x2="900.0" y2="336" stroke="#e5e5e5" stroke-width="1"/>
+<text x="900.0" y="358" text-anchor="middle" font-size="11" fill="#666">4.00</text>
+<text x="600" y="381" text-anchor="middle" font-size="12" fill="#666">step time (seconds)</text>
+<text x="288" y="172" text-anchor="end" font-size="14" fill="#333">Native Adafactor (~3.36s)</text>
+<rect x="300" y="150" width="504.0" height="34" fill="#8c9ba5" rx="3"/>
+<text x="812.0" y="173" font-size="13" font-weight="bold" fill="#8c9ba5">3.3600</text>
+<text x="288" y="234" text-anchor="end" font-size="14" fill="#333">v4 BLAPO-L (full scan)</text>
+<rect x="300" y="212" width="254.9" height="34" fill="#d98b3a" rx="3"/>
+<text x="562.9" y="235" font-size="13" font-weight="bold" fill="#d98b3a">1.6995</text>
+<text x="288" y="296" text-anchor="end" font-size="14" fill="#333">v5 INE-L</text>
+<rect x="300" y="274" width="241.1" height="34" fill="#2e8b57" rx="3"/>
+<text x="549.1" y="297" font-size="13" font-weight="bold" fill="#2e8b57">1.6075</text>
+<text x="500" y="460" text-anchor="middle" font-size="12" fill="#777">INE -5.41% vs v4; regression gate PASS (&lt;=+3%); verdict=INE_NO_REGRESSION</text>
+</svg>

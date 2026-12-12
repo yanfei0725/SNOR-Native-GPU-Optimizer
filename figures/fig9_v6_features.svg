@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" font-family="Segoe UI, Arial, sans-serif">
+  <rect width="1000" height="560" fill="#ffffff"/>
+  <text x="500" y="42" text-anchor="middle" font-size="23" font-weight="bold" fill="#1a1a1a">v6 features: measured, not assumed</text>
+  <text x="500" y="68" text-anchor="middle" font-size="13" fill="#555">URSA-0.6B step time (20 steps, 2 orders) + one-shot init + ISA LDS. Lower is better.</text>
+
+  <!-- Panel 1: small step time (left) -->
+  <text x="260" y="115" text-anchor="middle" font-size="17" font-weight="bold" fill="#1a1a1a">BLAPO-S step: low-LDS wins</text>
+  <!-- scale 0..0.6s over x=90..470 => 633px/s -->
+  <g stroke="#e5e5e5" stroke-width="1">
+    <line x1="90" y1="160" x2="90" y2="330" stroke="#888" stroke-width="2"/>
+    <line x1="90" y1="330" x2="470" y2="330" stroke="#888" stroke-width="2"/>
+    <line x1="216" y1="160" x2="216" y2="330"/>
+    <line x1="342" y1="160" x2="342" y2="330"/>
+    <line x1="468" y1="160" x2="468" y2="330"/>
+  </g>
+  <g font-size="10" fill="#666" text-anchor="middle">
+    <text x="90" y="346">0</text><text x="216" y="346">0.2</text>
+    <text x="342" y="346">0.4</text><text x="468" y="346">0.6 s</text>
+  </g>
+  <text x="85" y="195" text-anchor="end" font-size="12" fill="#333">cached LDS</text>
+  <rect x="90" y="178" width="230" height="26" fill="#d98b3a" rx="3"/>
+  <text x="326" y="196" font-size="12" font-weight="bold" fill="#333">0.0363</text>
+  <text x="85" y="237" text-anchor="end" font-size="12" fill="#333">low-LDS (ON)</text>
+  <rect x="90" y="220" width="133" height="26" fill="#2e8b57" rx="3"/>
+  <text x="229" y="238" font-size="12" font-weight="bold" fill="#2e8b57">0.0211</text>
+  <text x="85" y="279" text-anchor="end" font-size="12" fill="#333">low-LDS+gate</text>
+  <rect x="90" y="262" width="346" height="26" fill="#c0392b" rx="3"/>
+  <text x="235" y="280" font-size="12" font-weight="bold" fill="#fff">0.5466 (+2497%)</text>
+  <text x="260" y="308" font-size="12" font-weight="bold" fill="#2e8b57">low-LDS -41.9% vs cached</text>
+
+  <!-- divider -->
+  <line x1="500" y1="95" x2="500" y2="525" stroke="#d0d0d0" stroke-width="1" stroke-dasharray="6 5"/>
+
+  <!-- Panel 2: init + LDS + fullwidth (right) -->
+  <text x="750" y="115" text-anchor="middle" font-size="17" font-weight="bold" fill="#1a1a1a">Init, ISA LDS, full-width guard</text>
+  <g font-size="13" fill="#333">
+    <text x="560" y="170">One-shot init</text>
+    <text x="880" y="170" text-anchor="end" font-weight="bold" fill="#2e8b57">0.87 → 0.19 ms (-78.4%)</text>
+    <line x1="560" y1="182" x2="940" y2="182" stroke="#eee" stroke-width="1"/>
+
+    <text x="560" y="222">BLAPO-S LDS (ISA)</text>
+    <text x="880" y="222" text-anchor="end" font-weight="bold" fill="#2e8b57">37.9 → 5.1 KB (-86%)</text>
+    <line x1="560" y1="234" x2="940" y2="234" stroke="#eee" stroke-width="1"/>
+
+    <text x="560" y="274">Full-width step</text>
+    <text x="880" y="274" text-anchor="end" font-weight="bold" fill="#2e8b57">1.667 → 1.600 s (-4.02%)</text>
+    <line x1="560" y1="286" x2="940" y2="286" stroke="#eee" stroke-width="1"/>
+
+    <text x="560" y="326">Full-width loss diff</text>
+    <text x="880" y="326" text-anchor="end" font-weight="bold" fill="#333">0.0</text>
+    <line x1="560" y1="338" x2="940" y2="338" stroke="#eee" stroke-width="1"/>
+
+    <text x="560" y="378">ISA private segment</text>
+    <text x="880" y="378" text-anchor="end" font-weight="bold" fill="#333">0 (15 kernels, no spill)</text>
+    <line x1="560" y1="390" x2="940" y2="390" stroke="#eee" stroke-width="1"/>
+
+    <text x="560" y="430">v_fma_f32</text>
+    <text x="880" y="430" text-anchor="end" font-weight="bold" fill="#333">153 (FMA emitted)</text>
+  </g>
+
+  <!-- decision box -->
+  <rect x="530" y="455" width="440" height="52" fill="#f4f8f5" stroke="#2e8b57" stroke-width="1" rx="5"/>
+  <text x="750" y="477" text-anchor="middle" font-size="12" font-weight="bold" fill="#1a1a1a">Defaults chosen by measurement:</text>
+  <text x="750" y="496" text-anchor="middle" font-size="11" fill="#444">low-LDS ON, tiled init ON, global gate OFF (opt-in correctness mode)</text>
+
+  <line x1="60" y1="525" x2="940" y2="525" stroke="#e0e0e0" stroke-width="1"/>
+  <text x="500" y="548" text-anchor="middle" font-size="11" fill="#777">Source: data/ab_v6_features_20261212.json, data/bench_tiled_init.log, data/ab_ine_fullwidth_v6_20261212.json, native/blapo_isa_v6.s</text>
+</svg>

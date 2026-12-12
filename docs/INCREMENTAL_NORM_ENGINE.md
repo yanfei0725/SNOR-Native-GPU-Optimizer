@@ -86,21 +86,49 @@ python nextgen/tests/ab_ursa_ine_20261212.py
 
 ISA: `native/blapo_isa_v5.s` (11 kernels, zero private segment, 121 FMA).
 
-## Deferred work (honest status)
+## v6 features (implemented + measured)
 
-The following are real, tracked items — not claimed as done:
+Three previously-deferred items are now implemented behind env gates, each
+validated by end-to-end A/B (not by reasoning):
 
-1. **Global finite gate (P4).** Spec §7 requires all-or-nothing `F_t` with
-   cross-rank OR; the kernels currently use per-block skip. A separate
-   correctness change (new device flag kernel + distributed semantics).
-2. **Tensor-internal tiled reduction.** With INE the per-step scan is gone, so
-   this now only affects the one-shot init (~20 ms at full width). Useful for
-   the v4 rollback path, lower priority under v5.
-3. **Dynamic grid / worker count.** 512 workers is a fixed default; URSA has
+### 1. Low-LDS BLAPO-S (default ON) — `SNOR_S_LOWLDS`
+
+The fused kernel cached clipped-grad and weight in `sg/sw[4096]` = 32 KB LDS
+(total 37,908 B), capping residency at 1 CTA/CU on gfx1100 (64 KB LDS/CU). A
+template variant (`RELOAD=true`) drops the cache and re-reads from global in
+the update pass. ISA: **37,908 -> 5,140 B LDS (-86%)**, no private spill.
+URSA-0.6B A/B (20 steps, double order): **0.0363 -> 0.0211 s (-41.9%)**. The
+extra global read is far cheaper than the occupancy gain. Default ON;
+`SNOR_S_LOWLDS=0` restores the caching variant.
+
+### 2. Tiled group-norm init (default ON) — `SNOR_TILED_INIT`, `SNOR_TILE_SIZE`
+
+One-shot init now splits each parameter tensor into bounded tiles (default
+65,536 elements) via an int32 descriptor `{entry_idx, elem_start, elem_len, gid}`;
+many CTAs share what was a single-CTA scan of a 220M-element embedding.
+Measured init (URSA-scale plan, 5 reps): **0.87 -> 0.19 ms (-78.4%)**. This only
+affects init / recalib, not the steady step (INE already removed that scan).
+`SNOR_TILED_INIT=0` restores the per-tensor scan.
+
+### 3. Global finite gate (default OFF) — `SNOR_GLOBAL_FINITE`
+
+Spec §7 all-or-nothing `F_t`: a device-global flag (no GPU->CPU sync) that
+skips the WHOLE step — params, v/d/T, coef and norm cache all unchanged — if
+any block sees NaN/Inf. `snor_blapo_finite_or()` exposes the cross-rank OR hook
+for DDP/FSDP. Test `snor/tests/test_global_finite_gate.py`: ON -> all state
+byte-identical on NaN; OFF -> legacy per-block skip.
+
+**Default OFF, by measurement, not preference**: the extra full finite-scan
+pass costs **0.0211 -> 0.5466 s (+2497%, ~26x)** on URSA — it reintroduces
+exactly the full-weight pass INE was built to remove. It is kept as an opt-in
+correctness mode for runs that require strict all-or-nothing semantics.
+
+## Still deferred (honest status)
+
+1. **Dynamic grid / worker count.** 512 workers is a fixed default; URSA has
    484,111 logical blocks (~946 blocks/CTA serial). Tune against CU count and
    block size with isolated baselines before combining.
-4. **BLAPO-S occupancy.** `blapo_s_fused_ine` uses 37,908 B LDS -> 1 CTA/CU on
-   gfx1100. Reorganise `sg/sw` scratch to raise residency.
-5. **Tile-Native dataflow / minimum-traffic model / RDNA3-specific ISA tuning.**
+2. **Tile-Native dataflow / minimum-traffic model / RDNA3-specific ISA tuning.**
    Research directions; not implemented. Do not port CDNA assumptions (e.g.
    global-to-LDS builtins) to gfx1100.
+3. **CUDA backend, full DDP/FSDP integration.** Interfaces reserved; not built.

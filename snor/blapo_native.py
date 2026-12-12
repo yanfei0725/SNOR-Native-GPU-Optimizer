@@ -65,6 +65,25 @@ class _CtypesBlapoExt:
         self.has_ine = (self.dll_version == V5_VER and all(
             hasattr(self._dll, n) for n in
             ("snor_blapo_ine_init", "snor_blapo_step_ine", "snor_blapo_step_s_ine")))
+        # v6 optional capabilities (feature-gated; v5 DLL remains loadable).
+        self.has_tiled_init = hasattr(self._dll, "snor_blapo_ine_init_tiled")
+        if self.has_tiled_init:
+            self._ine_init_tiled = getattr(self._dll, "snor_blapo_ine_init_tiled")
+            self._ine_init_tiled.argtypes = [U] * 7 + [I] * 2
+            self._ine_init_tiled.restype = None
+        self.has_lowlds = hasattr(self._dll, "snor_blapo_step_s_ine_lowlds")
+        if self.has_lowlds:
+            self._step_s_ine_lowlds = getattr(self._dll, "snor_blapo_step_s_ine_lowlds")
+            self._step_s_ine_lowlds.argtypes = [U] * 13 + [I] * 5
+            self._step_s_ine_lowlds.restype = None
+        self.has_global_finite = hasattr(self._dll, "snor_blapo_set_global_finite")
+        if self.has_global_finite:
+            self._set_global_finite = getattr(self._dll, "snor_blapo_set_global_finite")
+            self._set_global_finite.argtypes = [I]
+            self._set_global_finite.restype = None
+            self._finite_or = getattr(self._dll, "snor_blapo_finite_or")
+            self._finite_or.argtypes = [I]
+            self._finite_or.restype = None
         if self.has_ine:
             self._ine_init = getattr(self._dll, "snor_blapo_ine_init")
             self._ine_init.argtypes = [U] * 6 + [I] * 2
@@ -102,6 +121,14 @@ class _CtypesBlapoExt:
         if self._set_profile is not None:
             self._set_profile(int(bool(on)))
 
+    def apply_rank_finite(self, all_finite: bool):
+        """DDP/FSDP hook: force device F_t from a cluster-wide all-reduce.
+        all_finite=False means some rank saw NaN -> whole step will be skipped.
+        Low-frequency path; call after the distributed reduction, before step.
+        """
+        if getattr(self, "has_global_finite", False):
+            self._finite_or(int(bool(all_finite)))
+
     def profile_last(self, device):
         if self._profile_get is None:
             return None
@@ -127,6 +154,11 @@ class _CtypesBlapoExt:
     def ine_init(self, I, X, H, S_group, rcount, rgroup, count, G):
         self._ine_init(I, X, H, S_group, rcount, rgroup, count, G)
 
+    def ine_init_tiled(self, I, X, TD, H, S_group, rcount, rgroup,
+                       total_tiles, G):
+        self._ine_init_tiled(I, X, TD, H, S_group, rcount, rgroup,
+                             total_tiles, G)
+
     def step_ine(self, I, X, H, S_partial, rcount, rgroup, S_group,
                  dopt, draw, diag, count, G, total_blocks, W, diag_on):
         self._step_ine(I, X, H, S_partial, rcount, rgroup, S_group,
@@ -134,10 +166,11 @@ class _CtypesBlapoExt:
 
     def step_s_ine(self, I, X, H, S_partial, rcount, rgroup, S_group,
                    dopt, draw, dopt_next, draw_next, gfirst, diag,
-                   count, G, total_blocks, W, diag_on):
-        self._step_s_ine(I, X, H, S_partial, rcount, rgroup, S_group,
-                         dopt, draw, dopt_next, draw_next, gfirst, diag,
-                         count, G, total_blocks, W, diag_on)
+                   count, G, total_blocks, W, diag_on, lowlds=False):
+        fn = self._step_s_ine_lowlds if (lowlds and self.has_lowlds) else self._step_s_ine
+        fn(I, X, H, S_partial, rcount, rgroup, S_group,
+           dopt, draw, dopt_next, draw_next, gfirst, diag,
+           count, G, total_blocks, W, diag_on)
 
 
 _DLL = Path(os.environ.get(
@@ -205,6 +238,10 @@ def _get_ext():
             raise RuntimeError(f"[blapo-native] DLL missing: {_DLL}")
         _EXT = _CtypesBlapoExt(_DLL)
         _EXT.set_workers(int(os.environ.get("BLAPO_WORKERS", "512")))
+        if _EXT.has_global_finite:
+            gf = os.environ.get("SNOR_GLOBAL_FINITE", "0").strip().lower() not in {
+                "0", "false", "no", "off"}
+            _EXT._set_global_finite(int(gf))
         prof = os.environ.get("BLAPO_PROFILE", "0").strip().lower() not in {
             "0", "false", "no", "off"}
         _EXT.set_profile(prof)
@@ -255,6 +292,9 @@ class NativeBlapoPlan:
         self.ine_W = max(1, min(max(1, workers_ini), NB))
         self.ine_enabled = os.environ.get("SNOR_INE", "1").strip().lower() not in {
             "0", "false", "no", "off"}
+        # low-LDS default ON: A/B measured 0.0363 -> 0.0211s on URSA (-41.9%).
+        self.s_lowlds = os.environ.get("SNOR_S_LOWLDS", "1").strip().lower() not in {
+            "0", "false", "no", "off"}
         self._ine_ready = False
         fp32_layout = [
             ("v_opt", NB), ("T", NB), ("coef", 2 * NB),
@@ -274,6 +314,26 @@ class NativeBlapoPlan:
             setattr(self, name, self._fp32_arena[fp32_offsets[name]:fp32_offsets[name] + n])
         for gid, g in enumerate(groups):
             self.rcount[gid] = sum(p.numel() for p in g["params"] if p.requires_grad)
+
+        # ---- v6 Tiled Group RMS descriptor (one-shot init only) ----
+        # Split each parameter tensor into bounded tiles so init no longer
+        # assigns a single CTA to a 220M-element embedding. int32-safe:
+        # elem_start is WITHIN one tensor, never a global prefix.
+        self.tiled_init = os.environ.get("SNOR_TILED_INIT", "1").strip().lower() not in {
+            "0", "false", "no", "off"}
+        tile_size = int(os.environ.get("SNOR_TILE_SIZE", "65536"))
+        td = []
+        for ei, e in enumerate(entries):
+            n = e["n"]
+            for s in range(0, n, tile_size):
+                tl = min(tile_size, n - s)
+                td.extend((ei, s, tl, e["gid"]))
+        if td:
+            self.tile_desc_t = torch.tensor(td, dtype=torch.int32, device=device)
+            self.total_tiles = len(td) // 4
+        else:
+            self.tile_desc_t = torch.zeros(4, dtype=torch.int32, device=device)
+            self.total_tiles = 0
 
         self.diag_on = os.environ.get("BLAPO_DIAG", "0").strip().lower() not in {
             "0", "false", "no", "off"}
@@ -389,10 +449,16 @@ class NativeBlapoPlan:
         changes. During the normal step path the norm is maintained exactly
         by the update stream, so this is only needed on explicit external edits.
         """
-        ext.ine_init(self.ptrs_t.data_ptr(), self.idxs_t.data_ptr(),
-                     self.hyper.data_ptr(), self.S_group.data_ptr(),
-                     self.rcount.data_ptr(), self.rgroup.data_ptr(),
-                     self.count, self.G)
+        if self.tiled_init and ext.has_tiled_init and self.total_tiles > 0:
+            ext.ine_init_tiled(self.ptrs_t.data_ptr(), self.idxs_t.data_ptr(),
+                               self.tile_desc_t.data_ptr(), self.hyper.data_ptr(),
+                               self.S_group.data_ptr(), self.rcount.data_ptr(),
+                               self.rgroup.data_ptr(), self.total_tiles, self.G)
+        else:
+            ext.ine_init(self.ptrs_t.data_ptr(), self.idxs_t.data_ptr(),
+                         self.hyper.data_ptr(), self.S_group.data_ptr(),
+                         self.rcount.data_ptr(), self.rgroup.data_ptr(),
+                         self.count, self.G)
         self._ine_ready = True
 
     def step(self, ext):
@@ -422,10 +488,11 @@ class NativeBlapoPlan:
                                self.d_raw.data_ptr(), self.d_opt_next.data_ptr(),
                                self.d_raw_next.data_ptr(), self.gfirst_t.data_ptr(),
                                self.diag.data_ptr(), self.count, self.G,
-                               self.total_blocks, self.ine_W, int(self.diag_on))
+                               self.total_blocks, self.ine_W, int(self.diag_on),
+                               lowlds=self.s_lowlds)
                 self.d_opt, self.d_opt_next = self.d_opt_next, self.d_opt
                 self.d_raw, self.d_raw_next = self.d_raw_next, self.d_raw
-                self.active_path = "small+ine"
+                self.active_path = "small+ine" + ("_lowlds" if self.s_lowlds else "")
             else:
                 ext.step_ine(self.ptrs_t.data_ptr(), self.idxs_t.data_ptr(),
                              self.hyper.data_ptr(), self.S_partial.data_ptr(),

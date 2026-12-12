@@ -48,6 +48,9 @@ Model: `NextGenDualStrand` full width, **3,490,451,583 params**, shape `(2,16,9,
 - **v5 Incremental Norm Engine (INE)**: group RMS is no longer recomputed by scanning all weights each step. The update kernel accumulates `w_new^2` (after dtype rounding) while writing weights; a bounded layered reduction produces the exact `S_g` for the next step. This deletes the dominant kernel (253 ms of a 291 ms URSA step). Shared by BLAPO-S and BLAPO-L. `SNOR_INE=0` rolls back to v4. See `docs/INCREMENTAL_NORM_ENGINE.md`.
 
 ![INE step time (URSA + full width)](figures/fig6_ine_step_time.svg)
+![URSA three arms](figures/fig7_ursa_three_arms.svg)
+![Full-width regression gate](figures/fig8_fullwidth_ine_regression_gate.svg)
+![v6 features measured](figures/fig9_v6_features.svg)
 
 ### Precision policy
 
@@ -92,8 +95,8 @@ In the NextGen trainer: `PYRAGATE_NG_R4_BLAPO=1 python -m nextgen.train ...` (na
 - ~~Small/fragmented workloads are routed to native Adafactor by default~~ **superseded by v5 INE**: on URSA-0.6B the INE-S path is 0.0361 s/step vs Adafactor 0.1112 s/step (-67.5%, 3.08x faster); the old v4 full-scan paths (0.289–0.293 s) are retained only for rollback via `SNOR_INE=0`. The v4 adaptive fallback reasoning still applies to v4 binaries. See `docs/ADAPTIVE_EXECUTION.md` and `docs/INCREMENTAL_NORM_ENGINE.md`.
 - Single-step loss differences (URSA max abs 0.08) are not convergence evidence; use held-out validation loss at matched token budget and time-to-target (`docs/CONVERGENCE_PROTOCOL.md`).
 - Stateless threshold (8 B/block state), AoSoA-vs-AoS measurement, Wave32/LDS hierarchical reduction and DDP/FSDP are future work.
-- **Global finite gate (spec §7) is not yet implemented**: finite skips are per-block (`cf=-1` sentinel), not an all-or-nothing device-global `F_t` with cross-rank OR. INE keeps params/state/norm-cache consistent under the per-block rule, but the global gate semantics remain a tracked correctness item.
-- `blapo_s_fused_ine` uses 37.9 KB LDS (1 CTA/CU on gfx1100); occupancy restructuring is deferred (P2).
+- **Global finite gate (spec §7)** is implemented but **default OFF**: `SNOR_GLOBAL_FINITE=1` enables device-global all-or-nothing `F_t` (no GPU->CPU sync, `snor_blapo_finite_or()` cross-rank hook). Measured cost +2497% (~26x) on URSA — the extra finite scan reintroduces the full-weight pass INE removed. Default stays per-block skip; enable only when strict semantics outweigh speed.
+- v6 low-LDS BLAPO-S is default ON (`SNOR_S_LOWLDS=0` rolls back): ISA LDS 37.9 KB -> 5.1 KB, URSA step -41.9%. Tiled init default ON (`SNOR_TILED_INIT=0` rolls back): init -78.4%.
 - BF16 master weights are intentionally not enabled.
 
 ---
@@ -109,4 +112,6 @@ In the NextGen trainer: `PYRAGATE_NG_R4_BLAPO=1 python -m nextgen.train ...` (na
 
 **v5 增量范数引擎（INE）**：group RMS 不再每步全权重重扫。更新 kernel 写回新权重时顺带累加舍入后的 `w_new²`，分层归约得到精确的下一步 `S_g`，彻底删掉占 URSA 单步 87% 的全扫描 kernel。S/L 两条路径共用。`SNOR_INE=0` 回滚 v4。满宽 1.6995→1.6075s（-5.41%，loss 差 0，回归门槛通过）；URSA-0.6B 0.2886→0.0361s（-67.5%，比原生 Adafactor 快 3.08×）。详见 `docs/INCREMENTAL_NORM_ENGINE.md`。
 
-限制：双序 16/20 步证据仍偏短，正式切默认需 ≥24 步长稳 + 真实训练 loss 曲线 + 看图；CUDA 后端、DDP/FSDP、无状态阈值、HIP Graph 均未实现或未启用。规格 §7 的**全局 finite gate（all-or-nothing + 跨 rank OR）尚未实现**，当前仍是 per-block skip（INE 保证了权重/状态/范数缓存一致，但语义不等于全局门控），列为独立正确性问题。`blapo_s_fused_ine` LDS 37.9KB（gfx1100 每 CU 仅驻留 1 CTA），occupancy 优化属后续。单步 loss 差不作为收敛优劣证据，需按 `docs/CONVERGENCE_PROTOCOL.md` 的同 token 验证 loss / 达目标时间比较。
+v6 三项改造（均实测、可回滚）：①BLAPO-S 低 LDS（默认开，`SNOR_S_LOWLDS=0` 回滚）：ISA LDS 37.9KB→5.1KB，URSA 步时 0.0363→0.0211s（-41.9%）；②Tiled 初始化（默认开，`SNOR_TILED_INIT=0` 回滚）：init 0.87→0.19ms（-78.4%）；③全局 finite gate（`SNOR_GLOBAL_FINITE=1` 开，**默认关**）：实现了规格 §7 的 all-or-nothing + 跨 rank OR hook，测试证明 NaN 时参数/v/d/T/范数全不变，但额外全量扫描使步时 +2497%（约 26×），故默认保持 per-block，仅在严格要求全局语义时开启。
+
+限制：双序 16/20 步证据仍偏短，正式切默认需 ≥24 步长稳 + 真实训练 loss 曲线 + 看图；CUDA 后端、完整 DDP/FSDP、无状态阈值、HIP Graph 均未实现或未启用。动态 worker 调度、Tile-Native 数据流、最小访存模型仍是研究方向。单步 loss 差不作为收敛优劣证据，需按 `docs/CONVERGENCE_PROTOCOL.md` 的同 token 验证 loss / 达目标时间比较。

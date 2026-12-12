@@ -90,6 +90,55 @@ BLAPO_API void snor_blapo_set_workers(int workers) {
     g_blapo_workers = workers > 0 ? workers : 0;
 }
 
+// ---- v6 global finite gate (spec §7 all-or-nothing) ----
+// Device-global F_t: 1 = all finite (commit), 0 = any non-finite in ANY block
+// -> the WHOLE step is skipped (params, v/d/T, coef unchanged). No GPU->CPU
+// sync: the flag lives on device and is read at the top of every stage kernel.
+// gating is off by default (call gf_reset+gf_scan only when enabled), because
+// a full finite scan costs an extra weight/grad pass; end-to-end A/B decides.
+__device__ int g_blapo_gfinite = 1;
+__global__ void blapo_gf_reset() { g_blapo_gfinite = 1; }
+__global__ void blapo_gf_scan(const long long* I, const int* X, int count) {
+    __shared__ float sm[256];
+    int tid = threadIdx.x;
+    float bad = 0.0f;
+    for (int t = blockIdx.x; t < count; t += gridDim.x) {
+        int n = b_x(X, t, 0), dtype = b_x(X, t, 1);
+        const void* gp = (const void*)b_i(I, t, 1);
+        const void* pp = (const void*)b_i(I, t, 0);
+        for (int i = tid; i < n; i += 256) {
+            float g = b_load(gp, i, dtype);
+            float w = b_load(pp, i, dtype);
+            if (!(isfinite(g) && isfinite(w))) bad += 1.0f;
+        }
+    }
+    sm[tid] = bad;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sm[tid] += sm[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0 && sm[0] > 0.5f) atomicMin(&g_blapo_gfinite, 0);
+}
+// Host hook for distributed finite OR (DDP/FSDP): after the cluster-wide
+// reduction, call with the combined flag (0 = some rank non-finite). This is
+// a low-frequency path (only when a NaN has been observed), not a per-step sync.
+BLAPO_API void snor_blapo_finite_or(int rank_flag) {
+    int v = rank_flag ? 1 : 0;
+    hipMemcpyToSymbol(g_blapo_gfinite, &v, sizeof(int), 0, hipMemcpyHostToDevice);
+}
+// Enable/disable the global gate. Off by default; each step calls reset+scan
+// only when enabled. Rolls back to per-block sentinel semantics when off.
+static bool g_gf_enabled = false;
+BLAPO_API void snor_blapo_set_global_finite(int on) {
+    g_gf_enabled = on != 0;
+    // Reset the device flag when toggling so a previous skipped step (F_t=0)
+    // does not linger and wrongly skip steps after the gate is disabled.
+    int one = 1;
+    hipMemcpyToSymbol(g_blapo_gfinite, &one, sizeof(int), 0, hipMemcpyHostToDevice);
+}
+// gf_begin is defined after blapo_grid (below).
+
 // ---- optional per-kernel profiling (off by default; no sync in step) ----
 static bool g_blapo_profile = false;
 static bool g_blapo_events_ready = false;
@@ -154,6 +203,8 @@ inline void prof_kernel_end(int k) { prof_mark(2 * k + 1); }
 //            v4 entry points are retained unchanged for rollback.
 #define BLAPO_KERNEL_VERSION 5
 #define BLAPO_ABI_HASH 20261214
+// v6 additions keep version 5 base ABI for v4/v5 rollback compatibility;
+// tiled-init / low-LDS / global-finite entries are feature-gated by exports.
 BLAPO_API int snor_blapo_version() {
     return BLAPO_KERNEL_VERSION * 1000000 + BLAPO_ABI_HASH;
 }
@@ -162,6 +213,13 @@ inline int blapo_grid(int total_work) {
     int g = g_blapo_workers > 0 ? g_blapo_workers : 512;
     if (g > total_work) g = total_work;
     return g < 1 ? 1 : g;
+}
+// Called at the top of every step FFI: reset F_t to 1, then scan all grad/weight
+// for finiteness. Grid-stride over tensors; one extra read pass (measured in A/B).
+static inline void gf_begin(const long long* I, const int* X, int count) {
+    if (!g_gf_enabled) return;
+    blapo_gf_reset<<<1, 1, 0, 0>>>();
+    blapo_gf_scan<<<blapo_grid(count), 256, 0, 0>>>(I, X, count);
 }
 
 // ---- group RMS ----
@@ -207,6 +265,48 @@ __global__ void blapo_rg_final(const float* rsum, const float* rcount,
     rgroup[g] = sqrtf(fmaxf(mean + b_h(H, g, 18), 0.0f));
 }
 
+// ---- v6 Tiled Group RMS (tensor-internal parallelism) ----
+// v4's blapo_rg_tile assigns ONE CTA per parameter tensor; a 220M-element
+// embedding is scanned by a single CTA (256 threads, ~860k iterations).
+// This kernel splits every tensor into bounded tiles so many CTAs share the
+// scan. Descriptor TD (int32, stride 4) is built ONCE by Python glue:
+//   {entry_idx, elem_start, elem_len, gid}
+// elem_start is within a single tensor -> int32-safe (max tensor 220M << 2^31).
+// No global element prefix (the 3.49e9 overflow bug stays avoided). Each CTA
+// accumulates per-group sums over its assigned tiles, then one atomicAdd per
+// group into rsum. Used ONLY by one-shot init / recalib, not the steady step.
+__global__ void blapo_rg_tiled(const long long* I, const int* X, const int* TD,
+                               int total_tiles, float* rsum, int G) {
+    __shared__ float sm[8][256];
+    int tid = threadIdx.x;
+    float acc[8];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) acc[g] = 0.0f;
+    for (int t = blockIdx.x; t < total_tiles; t += gridDim.x) {
+        int e = TD[t * 4 + 0];
+        int start = TD[t * 4 + 1];
+        int len = TD[t * 4 + 2];
+        int g = TD[t * 4 + 3];
+        int n = b_x(X, e, 0);
+        int dtype = b_x(X, e, 1);
+        const void* pp = (const void*)b_i(I, e, 0);
+        float mine = 0.0f;
+        for (int i = tid; i < len; i += 256) {
+            int idx = start + i;
+            if (idx < n) {
+                float w = b_load(pp, idx, dtype);
+                mine += w * w;
+            }
+        }
+        if (g >= 0 && g < 8) acc[g] += mine;
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        float s = b_block_sum(acc[g], sm[g], tid);
+        if (tid == 0 && s != 0.0f) atomicAdd(&rsum[g], s);
+    }
+}
+
 // ---- stage A: block stats + v update + coef ----
 // v_raw stored BF16: EMA accumulated in FP32, cast to BF16 on store,
 // reloaded via float() for h computation. v_opt/T/coef stay FP32.
@@ -214,6 +314,7 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
                                   const float* H, const float* rgroup,
                                   const float* dopt, const float* draw,
                                   void* diag, int diag_on, int total_blocks) {
+    if (g_blapo_gfinite == 0) return;   // global finite gate
     __shared__ float sm_clip[256], sm_raw[256], sm_w2[256], sm_sat[256], sm_bad[256];
     __shared__ float s_T, s_alpha;
     int tid = threadIdx.x;
@@ -319,6 +420,7 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
 
 // ---- group d update (after all blocks read old d) ----
 __global__ void blapo_group_d(const float* H, float* dopt, float* draw, int G) {
+    if (g_blapo_gfinite == 0) return;   // global finite gate: skip whole step
     int g = threadIdx.x;
     if (g >= G) return;
     float bo = b_h(H, g, 1), br = b_h(H, g, 2);
@@ -602,6 +704,7 @@ BLAPO_API void snor_blapo_step(u64 I, u64 X, u64 F, u64 H_ptr, u64 rsum_ptr,
     float* drw = (float*)draw_ptr;
     void* diag = diag_on ? (void*)diag_ptr : nullptr;
 
+    gf_begin(Iptr, Xptr, count);
     prof_begin();
     prof_kernel_begin(0);
     blapo_rg_reset<<<1, 64, 0, 0>>>(rsum, G);
@@ -650,6 +753,7 @@ BLAPO_API void snor_blapo_step_s(u64 I, u64 X, u64 F, u64 H_ptr,
     int* counter = (int*)counter_ptr;
     const int* gcta = (const int*)group_cta_ptr;
 
+    gf_begin(Iptr, Xptr, count);
     prof_begin();
     prof_kernel_begin(0);
     blapo_s_group_rms<<<blapo_grid(count), 256, 0, 0>>>(
@@ -687,7 +791,7 @@ BLAPO_API void snor_blapo_step_s(u64 I, u64 X, u64 F, u64 H_ptr,
 // ============================================================================
 
 // One-shot full init: S_g = sum w^2, r_g = sqrt(S_g/N_g + eps_w).
-// Reuses the proven v4 reduction kernels; called ONCE at construction /
+// Legacy per-tensor scan (v4 path); called ONCE at construction /
 // re-calibration, never in the steady-state step.
 BLAPO_API void snor_blapo_ine_init(u64 I, u64 X, u64 H_ptr, u64 S_ptr,
                                    u64 rcount_ptr, u64 rgroup_ptr,
@@ -703,6 +807,24 @@ BLAPO_API void snor_blapo_ine_init(u64 I, u64 X, u64 H_ptr, u64 S_ptr,
     blapo_rg_final<<<1, 64, 0, 0>>>(S, rcount, Hf, rg, G);
 }
 
+// v6 tiled one-shot init: same math, tensor-internal parallelism.
+BLAPO_API void snor_blapo_ine_init_tiled(u64 I, u64 X, u64 TD_ptr,
+                                         u64 H_ptr, u64 S_ptr,
+                                         u64 rcount_ptr, u64 rgroup_ptr,
+                                         int total_tiles, int G) {
+    const long long* Iptr = (const long long*)I;
+    const int* Xptr = (const int*)X;
+    const int* TD = (const int*)TD_ptr;
+    float* Hf = (float*)H_ptr;
+    float* S = (float*)S_ptr;
+    const float* rcount = (const float*)rcount_ptr;
+    float* rg = (float*)rgroup_ptr;
+    blapo_rg_reset<<<1, 64, 0, 0>>>(S, G);
+    blapo_rg_tiled<<<blapo_grid(total_tiles), 256, 0, 0>>>(
+        Iptr, Xptr, TD, total_tiles, S, G);
+    blapo_rg_final<<<1, 64, 0, 0>>>(S, rcount, Hf, rg, G);
+}
+
 // BLAPO-L update + INE partial. Same BLAPO math as blapo_update; the ONLY
 // addition is tacc[g] += nw*nw accumulated into registers while nw is already
 // resident, then one per-group CTA reduction + atomicAdd into S_partial.
@@ -711,6 +833,7 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
                                  int total_blocks, float* S_partial, int W) {
     __shared__ float sm_du[256], sm_w2[256], sm_p[256];
     __shared__ float s_c, s_inv, s_T, s_ag;
+    if (g_blapo_gfinite == 0) return;   // global finite gate
     int wid = blockIdx.x;
     int tid = threadIdx.x;
     float tacc[8];
@@ -781,16 +904,33 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
 }
 
 // BLAPO-S fused update + INE partial. k<=4096 verified by host analyzer.
-__global__ void blapo_s_fused_ine(const long long* I, const int* X, int count,
+// RELOAD=true: do NOT cache clipped-grad/weight in LDS (saves 32KB); re-load
+// them from global memory in the update pass. Math is identical; the trade-off
+// is one extra grad/weight read vs 6x more resident CTAs on gfx1100. Selection
+// is via env SNOR_S_LOWLDS and validated by end-to-end A/B, not by assumption.
+template <bool RELOAD>
+__global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int count,
                                   const float* H, const float* rgroup,
                                   float* dopt, float* draw,
                                   float* dopt_next, float* draw_next,
                                   const int* gfirst, void* diag,
                                   int diag_on, int total_blocks,
-                                  float* S_partial, int W) {
-    __shared__ float sg[4096], sw[4096];
+                                  float* S_partial, int W, int G) {
     __shared__ float sm[5][256];
+    __shared__ float sg_cache[RELOAD ? 1 : 4096], sw_cache[RELOAD ? 1 : 4096];
+#define sg sg_cache
+#define sw sw_cache
     __shared__ float s_T, s_alpha, s_c, s_inv, s_ag;
+    if (g_blapo_gfinite == 0) {
+        // Global skip: host still swaps d buffers after this call. Copy d into
+        // the next buffer so the swap is a semantic no-op (d unchanged).
+        if (threadIdx.x == 0) {
+            for (int g = 0; g < G; ++g) {
+                dopt_next[g] = dopt[g]; draw_next[g] = draw[g];
+            }
+        }
+        return;
+    }
     int wid = blockIdx.x;
     int tid = threadIdx.x;
     float tacc[8];
@@ -846,7 +986,7 @@ __global__ void blapo_s_fused_ine(const long long* I, const int* X, int count,
                 float gv = b_load(gp, i, dtype);
                 float wv = b_load(pp, i, dtype);
                 float gc = fminf(fmaxf(gv, -T), T);
-                sg[j] = gc; sw[j] = wv;
+                if (!RELOAD) { sg[j] = gc; sw[j] = wv; }
                 qc += gc * gc; qr += gv * gv; rw2 += wv * wv;
                 sat += (fabsf(gv) > T) ? 1.0f : 0.0f;
                 if (!(isfinite(gv) && isfinite(wv))) bad += 1.0f;
@@ -903,8 +1043,10 @@ __global__ void blapo_s_fused_ine(const long long* I, const int* X, int count,
             for (int j = tid; j < k; j += 256) {
                 int i = start + j;
                 if (i < n) {
-                    float wv = sw[j];
-                    float u = sg[j] * inv;
+                    float gv = RELOAD ? b_load(gp, i, dtype) : 0.0f;
+                    float wv = RELOAD ? b_load(pp, i, dtype) : sw[j];
+                    float gc = RELOAD ? fminf(fmaxf(gv, -T), T) : sg[j];
+                    float u = gc * inv;
                     float nw = fmaf(-lr * c, u, wv * ag);
                     b_store(pp, i, nw, dtype);
                     float nws = b_stored(nw, dtype);   // ROUNDED stored value
@@ -945,11 +1087,33 @@ __global__ void blapo_s_fused_ine(const long long* I, const int* X, int count,
     }
 }
 
+#undef sg
+#undef sw
+
+// Host dispatcher for the two fused variants. lowlds=true selects the
+// no-LDS-cache variant (RELOAD); both share identical BLAPO math.
+static inline void launch_s_fused_ine(bool lowlds, const long long* Iptr,
+        const int* Xptr, int count, const float* Hf, const float* rg,
+        float* dop, float* drw, float* dop_next, float* drw_next,
+        const int* gf, void* diag, int diag_on, int total_blocks,
+        float* Sp, int W, int G) {
+    if (lowlds) {
+        blapo_s_fused_ine_impl<true><<<blapo_grid(total_blocks), 256, 0, 0>>>(
+            Iptr, Xptr, count, Hf, rg, dop, drw, dop_next, drw_next,
+            gf, diag, diag_on, total_blocks, Sp, W, G);
+    } else {
+        blapo_s_fused_ine_impl<false><<<blapo_grid(total_blocks), 256, 0, 0>>>(
+            Iptr, Xptr, count, Hf, rg, dop, drw, dop_next, drw_next,
+            gf, diag, diag_on, total_blocks, Sp, W, G);
+    }
+}
+
 // Level-2 reduction: G CTAs, one per group; sums W bounded partials, writes
 // S_group[g] and r_g = sqrt(S_g/N_g + eps_w), then clears S_partial for next step.
 __global__ void blapo_ine_reduce(float* S_partial, const float* rcount,
                                  const float* H, float* S_group, float* rgroup,
                                  int W) {
+    if (g_blapo_gfinite == 0) return;   // skip whole step: keep cached S_g
     __shared__ float sm[256];
     int g = blockIdx.x;
     int tid = threadIdx.x;
@@ -987,6 +1151,7 @@ BLAPO_API void snor_blapo_step_ine(u64 I, u64 X, u64 H_ptr, u64 S_partial_ptr,
     float* drw = (float*)draw_ptr;
     void* diag = diag_on ? (void*)diag_ptr : nullptr;
 
+    gf_begin(Iptr, Xptr, count);
     prof_begin();
     prof_kernel_begin(0);
     blapo_block_stats<<<blapo_grid(total_blocks), 256, 0, 0>>>(
@@ -1025,14 +1190,40 @@ BLAPO_API void snor_blapo_step_s_ine(u64 I, u64 X, u64 H_ptr, u64 S_partial_ptr,
     const int* gf = (const int*)gfirst_ptr;
     void* diag = diag_on ? (void*)diag_ptr : nullptr;
 
+    gf_begin(Iptr, Xptr, count);
     prof_begin();
     prof_kernel_begin(0);
-    blapo_s_fused_ine<<<blapo_grid(total_blocks), 256, 0, 0>>>(
-        Iptr, Xptr, count, Hf, rg, dop, drw, dop_next, drw_next,
-        gf, diag, diag_on, total_blocks, Sp, W);
+    launch_s_fused_ine(false, Iptr, Xptr, count, Hf, rg, dop, drw,
+                       dop_next, drw_next, gf, diag, diag_on, total_blocks, Sp, W, G);
     prof_kernel_end(0);
     prof_kernel_begin(1);
     blapo_ine_reduce<<<G, 256, 0, 0>>>(Sp, rcount, Hf, Sg, rg, W);
     prof_kernel_end(1);
     prof_end();
+}
+
+// v6 low-LDS variant: identical math/state, no sg/sw LDS cache (RELOAD).
+BLAPO_API void snor_blapo_step_s_ine_lowlds(u64 I, u64 X, u64 H_ptr, u64 S_partial_ptr,
+                                     u64 rcount_ptr, u64 rgroup_ptr, u64 S_group_ptr,
+                                     u64 dopt_ptr, u64 draw_ptr, u64 dopt_next_ptr,
+                                     u64 draw_next_ptr, u64 gfirst_ptr, u64 diag_ptr,
+                                     int count, int G, int total_blocks, int W,
+                                     int diag_on) {
+    const long long* Iptr = (const long long*)I;
+    const int* Xptr = (const int*)X;
+    float* Hf = (float*)H_ptr;
+    float* Sp = (float*)S_partial_ptr;
+    const float* rcount = (const float*)rcount_ptr;
+    float* rg = (float*)rgroup_ptr;
+    float* Sg = (float*)S_group_ptr;
+    float* dop = (float*)dopt_ptr;
+    float* drw = (float*)draw_ptr;
+    float* dop_next = (float*)dopt_next_ptr;
+    float* drw_next = (float*)draw_next_ptr;
+    const int* gf = (const int*)gfirst_ptr;
+    void* diag = diag_on ? (void*)diag_ptr : nullptr;
+    gf_begin(Iptr, Xptr, count);
+    launch_s_fused_ine(true, Iptr, Xptr, count, Hf, rg, dop, drw,
+                       dop_next, drw_next, gf, diag, diag_on, total_blocks, Sp, W, G);
+    blapo_ine_reduce<<<G, 256, 0, 0>>>(Sp, rcount, Hf, Sg, rg, W);
 }

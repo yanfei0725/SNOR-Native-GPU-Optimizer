@@ -1,0 +1,43 @@
+{
+  "orders": {
+    "o1": {
+      "cached": {
+        "arm": "cached",
+        "median": 0.0363,
+        "path": "small+ine"
+      },
+      "lowlds": {
+        "arm": "lowlds",
+        "median": 0.021,
+        "path": "small+ine_lowlds"
+      },
+      "lowlds_gf": {
+        "arm": "lowlds_gf",
+        "median": 0.5466,
+        "path": "small+ine_lowlds"
+      }
+    },
+    "o2": {
+      "lowlds_gf": {
+        "arm": "lowlds_gf",
+        "median": 0.5466,
+        "path": "small+ine_lowlds"
+      },
+      "lowlds": {
+        "arm": "lowlds",
+        "median": 0.0211,
+        "path": "small+ine_lowlds"
+      },
+      "cached": {
+        "arm": "cached",
+        "median": 0.0362,
+        "path": "small+ine"
+      }
+    }
+  },
+  "summary": {
+    "cached": 0.036250000000000004,
+    "lowlds": 0.02105,
+    "lowlds_gf": 0.5466
+  }
+}

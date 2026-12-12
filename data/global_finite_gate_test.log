@@ -1,0 +1,8 @@
+[ERROR] amdgpu-arch not found.
+[blapo-native] eager plan ready: blocks=3 groups=2 path=small buffers_resident=1 warmup=1 init=702.4ms
+[gf] ON: whole step skipped on NaN (params/v/d/S/rg identical), weights_finite=True
+[blapo-native] eager plan ready: blocks=3 groups=2 path=small buffers_resident=1 warmup=1 init=1.2ms
+[gf] OFF: per-block skip (poisoned unchanged, healthy updated)
+[blapo-native] eager plan ready: blocks=3 groups=2 path=small buffers_resident=1 warmup=1 init=1.0ms
+[gf] DDP hook apply_rank_finite OK (callable, both states)
+ALL_GLOBAL_FINITE_GATE_OK

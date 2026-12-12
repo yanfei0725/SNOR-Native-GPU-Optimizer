@@ -125,6 +125,8 @@ Layered reduction keeps the partial buffer sized by worker count `W` (<=512), in
 
 Max abs loss difference 0.0; peak ~12.86 GB both arms. Regression gate (`INE median <= v4 + 3%`): **PASS**. Full width keeps its ~2x advantage over native Adafactor and is not sacrificed.
 
+Re-run on the final v6 binary (all three features compiled in, defaults applied): v4 median **1.667 s** vs INE **1.600 s** (-4.02%, double order o1 1.605/1.673, o2 1.595/1.661, loss diff 0.0, peak 12.85 GB) — no regression from the v6 additions. Raw: `data/ab_ine_fullwidth_v6_20261212.json`.
+
 ### Result: URSA-0.6B small teacher (double order, 20 steps)
 
 | Arm | Order 1 | Order 2 | Median | vs Adafactor |
@@ -154,9 +156,21 @@ INE removes the 253 ms full-scan kernel entirely, leaving only the fused update 
 
 See `data/ab_ine_fullwidth_20261212.json`, `data/ab_ursa_ine_20261212.json`, `snor/tests/test_ine_parity.py`.
 
-### Known gap: global finite gate (P4, not yet fixed)
+### v6 features: low-LDS, tiled init, global finite gate
 
-The implementation spec §7 requires a device-global validity flag `F_t` (any non-finite block => skip the *entire* step: params, v/d/T, applied-step unchanged; cross-rank global OR in DDP/FSDP). The kernels currently use a **per-block** sentinel (`cf[b*2] = -1`), so healthy blocks still update when another block is poisoned. This is an all-or-nothing semantic mismatch, tracked as a separate correctness fix; INE keeps weight/state/norm-cache consistent under the current per-block rule (verified above), but the global gate itself is not implemented.
+| Feature | Env (default) | Measured effect |
+|---|---|---|
+| Low-LDS BLAPO-S | `SNOR_S_LOWLDS=1` (ON) | ISA LDS 37,908 -> 5,140 B (-86%); URSA step 0.0363 -> **0.0211 s (-41.9%)** |
+| Tiled group-norm init | `SNOR_TILED_INIT=1` (ON) | init 0.87 -> **0.19 ms (-78.4%)**; init/recalib only |
+| Global finite gate | `SNOR_GLOBAL_FINITE=0` (OFF) | spec §7 all-or-nothing `F_t`; URSA step 0.0211 -> 0.5466 s (**+2497%**) |
+
+The global finite gate is implemented (device-global flag, no GPU->CPU sync,
+`snor_blapo_finite_or()` cross-rank hook) and passes
+`snor/tests/test_global_finite_gate.py` (NaN -> params/v/d/T/S/rgroup all
+byte-identical). It is **default OFF by measurement**: the extra full
+finite-scan pass reintroduces the exact full-weight traversal INE removes, at a
+~26x step cost. Enable only when strict all-or-nothing semantics outweigh
+throughput. `SNOR_S_LOWLDS=0` / `SNOR_TILED_INIT=0` roll back the other two.
 
 ## Caveats
 

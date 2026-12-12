@@ -1,0 +1,16 @@
+[ERROR] amdgpu-arch not found.
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=702.1ms
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=1.0ms
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=2.1ms
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=0.9ms
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=0.9ms
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=0.9ms
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=1.0ms
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=1.5ms
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=0.8ms
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=0.6ms
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=0.6ms
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=0.7ms
+[blapo-native] eager plan ready: blocks=1027 groups=1 path=small buffers_resident=1 warmup=1 init=0.8ms
+[TILED-INIT] tiled=0.19ms (tiles=19) legacy=0.87ms delta=-78.4%
+BENCH_TILED_INIT_OK
