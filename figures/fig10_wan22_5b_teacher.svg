@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" font-family="Segoe UI, Arial, sans-serif">
+<rect width="1000" height="560" fill="#ffffff"/>
+<text x="500" y="38" text-anchor="middle" font-size="22" font-weight="bold" fill="#1a1a1a">WAN2.2 TI2V-5B teacher: SNOR vs Adafactor</text>
+<text x="500" y="63" text-anchor="middle" font-size="13" fill="#555">Real Wan22Model fwd+bwd, 5.000B params, 24 steps, double order, same seed/shape; only optimizer varies</text>
+<line x1="300.0" y1="100" x2="300.0" y2="330" stroke="#e5e5e5" stroke-width="1"/>
+<text x="300.0" y="348" text-anchor="middle" font-size="11" fill="#666">0</text>
+<line x1="411.6" y1="100" x2="411.6" y2="330" stroke="#e5e5e5" stroke-width="1"/>
+<text x="411.6" y="348" text-anchor="middle" font-size="11" fill="#666">1</text>
+<line x1="523.2" y1="100" x2="523.2" y2="330" stroke="#e5e5e5" stroke-width="1"/>
+<text x="523.2" y="348" text-anchor="middle" font-size="11" fill="#666">2</text>
+<line x1="634.8" y1="100" x2="634.8" y2="330" stroke="#e5e5e5" stroke-width="1"/>
+<text x="634.8" y="348" text-anchor="middle" font-size="11" fill="#666">3</text>
+<line x1="746.4" y1="100" x2="746.4" y2="330" stroke="#e5e5e5" stroke-width="1"/>
+<text x="746.4" y="348" text-anchor="middle" font-size="11" fill="#666">4</text>
+<line x1="858.0" y1="100" x2="858.0" y2="330" stroke="#e5e5e5" stroke-width="1"/>
+<text x="858.0" y="348" text-anchor="middle" font-size="11" fill="#666">5</text>
+<text x="580" y="370" text-anchor="middle" font-size="12" fill="#666">optimizer step time (seconds, lower is better)</text>
+<text x="288.0" y="140" text-anchor="end" font-size="13" font-weight="normal" fill="#333">Adafactor  order1</text>
+<rect x="300.0" y="118" width="514.0" height="26" fill="#8c9ba5" rx="3"/>
+<text x="822.0" y="137" font-size="12" font-weight="bold" fill="#fff">4.6053</text>
+<text x="288.0" y="178" text-anchor="end" font-size="13" font-weight="normal" fill="#333">Adafactor  order2</text>
+<rect x="300.0" y="156" width="316.8" height="26" fill="#8c9ba5" rx="3"/>
+<text x="624.8" y="175" font-size="12" font-weight="bold" fill="#8c9ba5">2.8386</text>
+<text x="288.0" y="216" text-anchor="end" font-size="13" font-weight="normal" fill="#333">SNOR  order1</text>
+<rect x="300.0" y="194" width="96.0" height="26" fill="#2e8b57" rx="3"/>
+<text x="404.0" y="213" font-size="12" font-weight="bold" fill="#2e8b57">0.8606</text>
+<text x="288.0" y="254" text-anchor="end" font-size="13" font-weight="normal" fill="#333">SNOR  order2</text>
+<rect x="300.0" y="232" width="64.0" height="26" fill="#2e8b57" rx="3"/>
+<text x="372.0" y="251" font-size="12" font-weight="bold" fill="#2e8b57">0.5737</text>
+<text x="288.0" y="292" text-anchor="end" font-size="13" font-weight="bold" fill="#333">Adafactor  median</text>
+<rect x="300.0" y="270" width="415.4" height="26" fill="#5b6b75" rx="3"/>
+<text x="723.4" y="289" font-size="12" font-weight="bold" fill="#5b6b75">3.7219</text>
+<text x="288.0" y="330" text-anchor="end" font-size="13" font-weight="bold" fill="#333">SNOR  median</text>
+<rect x="300.0" y="308" width="80.0" height="26" fill="#1e7a4a" rx="3"/>
+<text x="388.0" y="327" font-size="12" font-weight="bold" fill="#1e7a4a">0.7171</text>
+<text x="500" y="400" text-anchor="middle" font-size="14" font-weight="bold" fill="#1e7a4a">SNOR -80.7% vs Adafactor  (5.19x faster), both orders agree</text>
+<text x="280" y="425" text-anchor="middle" font-size="15" font-weight="bold" fill="#1a1a1a">Loss trajectory (order1, first 12 steps)</text>
+<line x1="90" y1="440" x2="90" y2="520" stroke="#888" stroke-width="2"/>
+<line x1="90" y1="520" x2="470" y2="520" stroke="#888" stroke-width="2"/>
+<polyline points="90.0,449.6 124.5,502.5 159.1,461.5 193.6,515.5 228.2,465.0 262.7,507.7 297.3,449.3 331.8,462.9 366.4,447.9 400.9,504.9 435.5,453.6 470.0,476.9" fill="none" stroke="#8c9ba5" stroke-width="2"/>
+<circle cx="90.0" cy="449.6" r="2.4" fill="#8c9ba5"/>
+<circle cx="124.5" cy="502.5" r="2.4" fill="#8c9ba5"/>
+<circle cx="159.1" cy="461.5" r="2.4" fill="#8c9ba5"/>
+<circle cx="193.6" cy="515.5" r="2.4" fill="#8c9ba5"/>
+<circle cx="228.2" cy="465.0" r="2.4" fill="#8c9ba5"/>
+<circle cx="262.7" cy="507.7" r="2.4" fill="#8c9ba5"/>
+<circle cx="297.3" cy="449.3" r="2.4" fill="#8c9ba5"/>
+<circle cx="331.8" cy="462.9" r="2.4" fill="#8c9ba5"/>
+<circle cx="366.4" cy="447.9" r="2.4" fill="#8c9ba5"/>
+<circle cx="400.9" cy="504.9" r="2.4" fill="#8c9ba5"/>
+<circle cx="435.5" cy="453.6" r="2.4" fill="#8c9ba5"/>
+<circle cx="470.0" cy="476.9" r="2.4" fill="#8c9ba5"/>
+<polyline points="90.0,449.5 124.5,504.5 159.1,465.3 193.6,514.9 228.2,463.7 262.7,507.2 297.3,448.8 331.8,462.2 366.4,444.5 400.9,505.7 435.5,452.5 470.0,476.9" fill="none" stroke="#2e8b57" stroke-width="2"/>
+<circle cx="90.0" cy="449.5" r="2.4" fill="#2e8b57"/>
+<circle cx="124.5" cy="504.5" r="2.4" fill="#2e8b57"/>
+<circle cx="159.1" cy="465.3" r="2.4" fill="#2e8b57"/>
+<circle cx="193.6" cy="514.9" r="2.4" fill="#2e8b57"/>
+<circle cx="228.2" cy="463.7" r="2.4" fill="#2e8b57"/>
+<circle cx="262.7" cy="507.2" r="2.4" fill="#2e8b57"/>
+<circle cx="297.3" cy="448.8" r="2.4" fill="#2e8b57"/>
+<circle cx="331.8" cy="462.2" r="2.4" fill="#2e8b57"/>
+<circle cx="366.4" cy="444.5" r="2.4" fill="#2e8b57"/>
+<circle cx="400.9" cy="505.7" r="2.4" fill="#2e8b57"/>
+<circle cx="435.5" cy="452.5" r="2.4" fill="#2e8b57"/>
+<circle cx="470.0" cy="476.9" r="2.4" fill="#2e8b57"/>
+<text x="480" y="476.9" font-size="11" fill="#8c9ba5">Adafactor</text>
+<text x="480" y="490.9" font-size="11" fill="#2e8b57">SNOR</text>
+<text x="280" y="548" text-anchor="middle" font-size="11" fill="#777">loss_max_abs=0.0902 (different formulas; not convergence evidence)</text>
+</svg>

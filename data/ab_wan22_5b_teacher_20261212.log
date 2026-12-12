@@ -1,0 +1,8 @@
+[WAN5B] Wan22Model layers=30 dim=3072 params=4,999,787,712 (5.000B)
+[WAN5B] order1 adafactor  median=4.6053s peak=21.553GB n=24 loss_last=1.599738
+[blapo-native] eager plan ready: blocks=2550163 groups=6 path=large buffers_resident=1 warmup=1 init=707.0ms
+[WAN5B] order1 snor       median=0.8606s peak=21.818GB n=24 loss_last=1.604699
+[blapo-native] eager plan ready: blocks=2550163 groups=6 path=large buffers_resident=1 warmup=1 init=399.1ms
+[WAN5B] order2 snor       median=0.5737s peak=22.091GB n=24 loss_last=1.604699
+[WAN5B] order2 adafactor  median=2.8386s peak=22.1GB n=24 loss_last=1.599738
+[WAN5B] deltas=[-81.313, -79.789]% loss_max=0.090208 report=K:\ai\_engines\2026-12-01-16-45-03\outputs\ab_wan22_5b_teacher_20261212.json
