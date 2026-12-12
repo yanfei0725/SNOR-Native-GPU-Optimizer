@@ -1,0 +1,56 @@
+[ERROR] amdgpu-arch not found.
+[AB-O2] clean reverse order: SNOR via BLAPO formula FIRST, then Adafactor
+[nextgen] teacher_pack={'enabled': False, 'packs': 0, 'window': 2000, 'fsq_target_forbidden': True} full={'enabled': False, 'packs': 0, 'cache': {'hits': 0, 'misses': 0, 'size': 0, 'key': ('URSA-0.6B-FSQ320', 'utr-v2')}, 'exit': {'n': 0, 'independent': False, 'mean': 0.0}, 'fsq_target_forbidden': True, 'four_adapters': True}
+[nextgen] pra={'stage': 'structure', 'step': 0, 'terminated': False, 'reason': '', 'struct_weight': 1.0, 'rel_weight': 0.0}
+[nextgen] world_obj=True p2_active=True
+[nextgen] optimizer=BLAPO(SGAO-R4 calibrated, groups=attention,output,ffn,norm,aux,generic)
+[blapo-native] eager plan ready: blocks=2286096 groups=6 path=large buffers_resident=1 warmup=1 init=665.1ms
+[nextgen] optimizer-stream-overlap=ON (event ordered)
+[step 0] loss=0.6678 dt=6.091s peak=12.86GB | fb=5.31 clip=0.27 step=0.31 ema=0.21 | pra=structure
+[step 1] loss=0.5690 dt=1.489s peak=12.86GB | fb=0.65 clip=0.03 step=0.59 ema=0.21 | pra=structure
+[step 2] loss=0.5380 dt=1.539s peak=12.86GB | fb=0.71 clip=0.04 step=0.58 ema=0.21 | pra=structure
+[step 3] loss=0.5598 dt=1.477s peak=12.86GB | fb=0.65 clip=0.03 step=0.59 ema=0.20 | pra=structure
+[step 4] loss=0.5429 dt=1.535s peak=12.86GB | fb=0.71 clip=0.03 step=0.59 ema=0.20 | pra=structure
+[step 5] loss=0.5472 dt=1.479s peak=12.86GB | fb=0.65 clip=0.03 step=0.59 ema=0.20 | pra=structure
+[step 6] loss=0.8673 dt=1.563s peak=12.86GB | fb=0.73 clip=0.03 step=0.58 ema=0.21 | pra=structure
+[step 7] loss=0.5729 dt=1.467s peak=12.86GB | fb=0.65 clip=0.03 step=0.58 ema=0.20 | pra=structure
+[step 8] loss=0.4007 dt=1.542s peak=12.86GB | fb=0.72 clip=0.03 step=0.58 ema=0.20 | pra=structure
+[step 9] loss=0.2475 dt=1.473s peak=12.86GB | fb=0.65 clip=0.03 step=0.58 ema=0.20 | pra=structure
+[step 10] loss=0.4635 dt=1.546s peak=12.86GB | fb=0.72 clip=0.03 step=0.59 ema=0.20 | pra=structure
+[step 11] loss=0.6447 dt=1.477s peak=12.86GB | fb=0.65 clip=0.03 step=0.58 ema=0.21 | pra=structure
+[step 12] loss=0.2475 dt=1.579s peak=12.86GB | fb=0.78 clip=0.03 step=0.56 ema=0.21 | pra=structure
+[step 13] loss=0.5240 dt=1.484s peak=12.86GB | fb=0.65 clip=0.03 step=0.59 ema=0.20 | pra=structure
+[step 14] loss=0.2475 dt=1.544s peak=12.86GB | fb=0.70 clip=0.03 step=0.60 ema=0.21 | pra=structure
+[step 15] loss=0.5174 dt=1.475s peak=12.86GB | fb=0.63 clip=0.03 step=0.60 ema=0.20 | pra=structure
+[step 16] loss=0.5575 dt=1.527s peak=12.86GB | fb=0.69 clip=0.03 step=0.59 ema=0.21 | pra=structure
+[step 17] loss=0.5546 dt=1.477s peak=12.86GB | fb=0.64 clip=0.03 step=0.59 ema=0.21 | pra=structure
+[nextgen] params=3,490,451,583 (3.490B)
+[nextgen] step_median=1.506s min=1.467s n=16 peak_max=12.86GB
+[AB-O2] blapo      median=1.527s peak=12.8619GB n=15
+[nextgen] teacher_pack={'enabled': False, 'packs': 0, 'window': 2000, 'fsq_target_forbidden': True} full={'enabled': False, 'packs': 0, 'cache': {'hits': 0, 'misses': 0, 'size': 0, 'key': ('URSA-0.6B-FSQ320', 'utr-v2')}, 'exit': {'n': 0, 'independent': False, 'mean': 0.0}, 'fsq_target_forbidden': True, 'four_adapters': True}
+[nextgen] pra={'stage': 'structure', 'step': 0, 'terminated': False, 'reason': '', 'struct_weight': 1.0, 'rel_weight': 0.0}
+[nextgen] world_obj=True p2_active=True
+[nextgen] optimizer=Adafactor 原生（回滚路径）
+[nextgen] optimizer-stream-overlap=ON (event ordered)
+[step 0] loss=0.6678 dt=3.981s peak=18.40GB | fb=0.69 clip=0.03 step=3.26 ema=0.00 | pra=structure
+[step 1] loss=0.5689 dt=3.247s peak=18.40GB | fb=0.72 clip=0.03 step=2.48 ema=0.00 | pra=structure
+[step 2] loss=0.5379 dt=3.098s peak=18.40GB | fb=0.89 clip=0.03 step=2.17 ema=0.00 | pra=structure
+[step 3] loss=0.5597 dt=3.237s peak=18.40GB | fb=0.70 clip=0.09 step=2.43 ema=0.00 | pra=structure
+[step 4] loss=0.5429 dt=3.424s peak=18.40GB | fb=0.80 clip=0.05 step=2.57 ema=0.00 | pra=structure
+[step 5] loss=0.5472 dt=3.430s peak=18.40GB | fb=0.93 clip=0.04 step=2.45 ema=0.00 | pra=structure
+[step 6] loss=0.8672 dt=3.408s peak=18.40GB | fb=0.81 clip=0.04 step=2.53 ema=0.00 | pra=structure
+[step 7] loss=0.5728 dt=3.615s peak=18.40GB | fb=1.02 clip=0.04 step=2.54 ema=0.00 | pra=structure
+[step 8] loss=0.4006 dt=3.451s peak=18.40GB | fb=0.83 clip=0.04 step=2.57 ema=0.00 | pra=structure
+[step 9] loss=0.2474 dt=3.529s peak=18.40GB | fb=0.92 clip=0.04 step=2.56 ema=0.00 | pra=structure
+[step 10] loss=0.4634 dt=3.222s peak=18.40GB | fb=0.85 clip=0.03 step=2.34 ema=0.00 | pra=structure
+[step 11] loss=0.6446 dt=3.370s peak=18.40GB | fb=0.80 clip=0.03 step=2.53 ema=0.00 | pra=structure
+[step 12] loss=0.2473 dt=3.367s peak=18.40GB | fb=0.80 clip=0.03 step=2.52 ema=0.00 | pra=structure
+[step 13] loss=0.5238 dt=3.350s peak=18.40GB | fb=0.81 clip=0.03 step=2.49 ema=0.00 | pra=structure
+[step 14] loss=0.2474 dt=3.356s peak=18.40GB | fb=0.81 clip=0.03 step=2.51 ema=0.00 | pra=structure
+[step 15] loss=0.5173 dt=3.362s peak=18.40GB | fb=0.82 clip=0.03 step=2.50 ema=0.00 | pra=structure
+[step 16] loss=0.5573 dt=3.387s peak=18.40GB | fb=0.83 clip=0.03 step=2.51 ema=0.00 | pra=structure
+[step 17] loss=0.5544 dt=3.342s peak=18.40GB | fb=0.86 clip=0.03 step=2.44 ema=0.00 | pra=structure
+[nextgen] params=3,490,451,583 (3.490B)
+[nextgen] step_median=3.368s min=3.098s n=16 peak_max=18.40GB
+[AB-O2] adafactor  median=3.37s peak=18.405GB n=15
+[AB-O2] delta=-54.69% loss_max=0.000200 verdict=BLAPO_FASTER

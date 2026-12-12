@@ -1,45 +1,71 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 500" font-family="Segoe UI, Arial, sans-serif">
-  <rect width="900" height="500" fill="#ffffff"/>
-  <text x="450" y="40" text-anchor="middle" font-size="23" font-weight="bold" fill="#1a1a1a">Cold-Start Elimination &amp; Peak Memory</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" font-family="Segoe UI, Arial, sans-serif">
+  <rect width="1000" height="560" fill="#ffffff"/>
+  <text x="500" y="44" text-anchor="middle" font-size="26" font-weight="bold" fill="#1a1a1a">Cold-Start Elimination &amp; Peak Memory</text>
+  <text x="500" y="72" text-anchor="middle" font-size="14" fill="#666">T1 is measured on a small shape; peak memory is measured on the full-width model</text>
+  <line x1="500" y1="100" x2="500" y2="500" stroke="#dddddd" stroke-width="1"/>
 
-  <!-- LEFT: T1 stages -->
-  <text x="240" y="80" text-anchor="middle" font-size="16" font-weight="bold" fill="#333">First-step latency T1 (small shape)</text>
-  <line x1="70" y1="410" x2="450" y2="410" stroke="#888" stroke-width="2"/>
-  <g stroke="#e5e5e5">
-    <line x1="70" y1="410" x2="450" y2="410"/><line x1="70" y1="345" x2="450" y2="345"/>
-    <line x1="70" y1="280" x2="450" y2="280"/><line x1="70" y1="215" x2="450" y2="215"/>
-    <line x1="70" y1="150" x2="450" y2="150"/>
+  <!-- LEFT: first-step latency -->
+  <text x="260" y="110" text-anchor="middle" font-size="17" font-weight="bold" fill="#333">First-step latency T1 (ms)</text>
+  <line x1="80" y1="430" x2="450" y2="430" stroke="#888" stroke-width="2"/>
+  <g stroke="#e5e5e5" stroke-width="1">
+    <line x1="80" y1="430" x2="450" y2="430"/>
+    <line x1="80" y1="361.5" x2="450" y2="361.5"/>
+    <line x1="80" y1="293" x2="450" y2="293"/>
+    <line x1="80" y1="224.5" x2="450" y2="224.5"/>
+    <line x1="80" y1="156" x2="450" y2="156"/>
   </g>
   <g font-size="11" fill="#666" text-anchor="end">
-    <text x="64" y="414">0</text><text x="64" y="349">250</text>
-    <text x="64" y="284">500</text><text x="64" y="219">750</text>
-    <text x="64" y="154">1000</text>
+    <text x="70" y="434">0</text>
+    <text x="70" y="365.5">250</text>
+    <text x="70" y="297">500</text>
+    <text x="70" y="228.5">750</text>
+    <text x="70" y="160">1000</text>
   </g>
-  <!-- scale: 1ms = 0.26px ; 853->221.8 y=188 ; 702->182.5 y=227.5 ; 150->39 y=371 -->
-  <rect x="100" y="188" width="70" height="222" fill="#999"/>
-  <rect x="200" y="227.5" width="70" height="182.5" fill="#4f6bed"/>
-  <rect x="300" y="371" width="70" height="39" fill="#2ca25f"/>
-  <text x="135" y="180" text-anchor="middle" font-size="13" font-weight="bold" fill="#666">853ms</text>
-  <text x="235" y="220" text-anchor="middle" font-size="13" font-weight="bold" fill="#4f6bed">702ms</text>
-  <text x="335" y="363" text-anchor="middle" font-size="13" font-weight="bold" fill="#2ca25f">150ms</text>
-  <g font-size="11" fill="#444" text-anchor="middle">
-    <text x="135" y="428">lazy plan</text>
-    <text x="235" y="428">eager+arena</text>
-    <text x="335" y="428">+ warmup</text>
+  <!-- scale: 0.274 px per ms -->
+  <rect x="110" y="196.3" width="80" height="233.7" fill="#999999"/>
+  <rect x="220" y="237.7" width="80" height="192.3" fill="#4f6bed"/>
+  <rect x="330" y="388.9" width="80" height="41.1" fill="#2ca25f"/>
+  <g font-size="13" font-weight="bold" text-anchor="middle">
+    <text x="150" y="186.3" fill="#666666">853 ms</text>
+    <text x="260" y="227.7" fill="#4f6bed">702 ms</text>
+    <text x="370" y="378.9" fill="#2ca25f">150 ms</text>
   </g>
-  <text x="260" y="462" text-anchor="middle" font-size="13" fill="#2ca25f" font-weight="bold">T1 reduced 82%; cost moved to transparent startup</text>
+  <g font-size="12" fill="#444444" text-anchor="middle">
+    <text x="150" y="452">lazy plan</text>
+    <text x="260" y="452">eager + arena</text>
+    <text x="370" y="452">+ warmup</text>
+  </g>
+  <text x="260" y="490" text-anchor="middle" font-size="13" fill="#2ca25f" font-weight="bold">T1 reduced 82%; setup moved to transparent startup</text>
 
   <!-- RIGHT: peak memory -->
-  <text x="680" y="80" text-anchor="middle" font-size="16" font-weight="bold" fill="#333">Peak GPU memory (full width)</text>
-  <line x1="510" y1="410" x2="880" y2="410" stroke="#888" stroke-width="2"/>
-  <!-- scale: base y=410 at 0GB, 20px per GB -->
-  <rect x="570" y="42" width="90" height="368" fill="#4f6bed"/>
-  <rect x="700" y="152.2" width="90" height="257.8" fill="#e05252"/>
-  <text x="615" y="34" text-anchor="middle" font-size="14" font-weight="bold" fill="#4f6bed">18.41 GB</text>
-  <text x="745" y="145" text-anchor="middle" font-size="14" font-weight="bold" fill="#e05252">12.89 GB</text>
-  <g font-size="12" fill="#444" text-anchor="middle">
-    <text x="615" y="428">Adafactor</text>
-    <text x="745" y="428">SNOR</text>
+  <text x="750" y="110" text-anchor="middle" font-size="17" font-weight="bold" fill="#333">Peak GPU memory (GB)</text>
+  <line x1="560" y1="430" x2="940" y2="430" stroke="#888" stroke-width="2"/>
+  <g stroke="#e5e5e5" stroke-width="1">
+    <line x1="560" y1="430" x2="940" y2="430"/>
+    <line x1="560" y1="360" x2="940" y2="360"/>
+    <line x1="560" y1="290" x2="940" y2="290"/>
+    <line x1="560" y1="220" x2="940" y2="220"/>
+    <line x1="560" y1="150" x2="940" y2="150"/>
   </g>
-  <text x="695" y="462" text-anchor="middle" font-size="13" fill="#2ca25f" font-weight="bold">-5.5 GB peak (-30%)</text>
+  <g font-size="11" fill="#666" text-anchor="end">
+    <text x="550" y="434">0</text>
+    <text x="550" y="364">5</text>
+    <text x="550" y="294">10</text>
+    <text x="550" y="224">15</text>
+    <text x="550" y="154">20</text>
+  </g>
+  <!-- scale: 14 px per GB -->
+  <rect x="620" y="172.3" width="80" height="257.7" fill="#4f6bed"/>
+  <rect x="770" y="249.5" width="80" height="180.5" fill="#e05252"/>
+  <g font-size="13" font-weight="bold" text-anchor="middle">
+    <text x="660" y="162.3" fill="#4f6bed">18.41 GB</text>
+    <text x="810" y="239.5" fill="#e05252">12.89 GB</text>
+  </g>
+  <g font-size="12" fill="#444444" text-anchor="middle">
+    <text x="660" y="452">Adafactor</text>
+    <text x="810" y="452">SNOR / BLAPO</text>
+  </g>
+  <text x="750" y="490" text-anchor="middle" font-size="13" fill="#2ca25f" font-weight="bold">-5.52 GB peak (-30%)</text>
+
+  <text x="500" y="535" text-anchor="middle" font-size="12" fill="#888">RX 7900 XT, ROCm, Windows; same seed / shape / accumulation; lower is better.</text>
 </svg>

@@ -22,6 +22,9 @@ All numbers below are **end-to-end**, measured on the real full-width model, not
 |---|---|---|---|---|
 | 1 | 3.251 s | 1.632 s | **-49.8%** | 18.41 → 12.89 GB |
 | 2 (clean re-run) | 3.343 s | 1.741 s | **-47.9%** | 18.41 → 12.86 GB |
+| 2 (v4 clean re-run) | 3.370 s | 1.527 s | **-54.7%** | 18.41 → 12.86 GB |
+
+The v4 DLL did not regress the large path; after killing a stale background process that had contaminated one attempt, the clean v4 reverse order reproduced the speedup with max loss difference 0.0002. Raw log: `data/ab_true_model_order2_v4_truly_clean.log`.
 
 The first `order2` attempt in `data/ab_true_model_20261212.json` was contaminated by a concurrent GPU process (both arms slowed 2–3×, peak rose to ~20 GB); it is kept only for transparency and superseded by the clean `data/ab_true_model_order2_clean.json`.
 
