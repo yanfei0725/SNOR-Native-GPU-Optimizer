@@ -60,6 +60,23 @@ typedef unsigned long long u64;
 #ifndef SNOR_TRUST_SQ
 #define SNOR_TRUST_SQ 1
 #endif
+// SNOR_MFO1: Trust 系数与预条件合并（MFO-1）。
+//   D = vhat + eps, B = D + eps_c, E = D + eps, m_u = q_c / B。
+//   原路径分别算 c 与 inv=rsqrt(E)，最终只用到乘积 s = c*inv。
+//   激活分支（m_u > dcap^2）且 eps_c == eps（即 B == E）时：
+//     s = dcap*rsqrt(m_u+eps_c) * rsqrt(B) = dcap*rsqrt(q_c + eps_c*B)
+//   两个 rsqrt 合成一个，且不再需要 m_u。非激活分支 s = rsqrt(B) 不变。
+//   eps_c != eps 时不启用（host 按组判定写 hyper[20]），仍走原式：
+//   一般式 s = dcap*sqrt(B/(E*(q_c+eps_c*B))) 仍含除法，没有收益。
+// SNOR_MFO2: Trust 激活判断平方域化（MFO-2）。
+//   m_u <= dcap^2  <=>  q_c <= dcap^2 * B   （仅需 B > 0，由 fmaxf(d_safe) 保证）
+//   免去为判断而单独计算 m_u 的除法。
+#ifndef SNOR_MFO1
+#define SNOR_MFO1 1
+#endif
+#ifndef SNOR_MFO2
+#define SNOR_MFO2 1
+#endif
 
 // Parameter tensor load/store by dtype code (0=fp32, 1=bf16, 2=fp16)
 __device__ __forceinline__ float b_load(const void* p, int i, int dtype) {
@@ -455,15 +472,53 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
                 // 非激活分支因此不再需要独立的 sqrt（rw 只为 dcap 服务）。
                 float _A = fmaxf(rw2m + b_h(H, g, 18), kappa * kappa * rg * rg);
                 float _dcap2 = rho * rho * _A;
-                float c = (m_u <= _dcap2) ? 1.0f
-                                          : rho * sqrtf(_A) * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
 #else
                 float rw = sqrtf(fmaxf(rw2m + b_h(H, g, 18), 0.0f));
                 float dcap = rho * fmaxf(rw, kappa * rg);
-                float c = (m_u <= dcap * dcap) ? 1.0f
-                                               : dcap * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
+                float _dcap2 = dcap * dcap;
 #endif
-                c = fminf(c, cap_max);
+#if SNOR_MFO2
+                // MFO-2：m_u <= dcap^2 <=> q_c <= dcap^2 * B（B>0 由 fmaxf(d_safe) 保证）
+                bool _active = (q_clip > _dcap2 * (denom + eps_c));
+#else
+                bool _active = (m_u > _dcap2);
+#endif
+                // c 与 _mfo_inv 必须声明在 #if 之外：关闭 MFO1 时下面的
+                // 回滚分支仍要写它们，否则 -DSNOR_MFO1=0 直接编译失败
+                // （实测 undeclared identifier 'c'）。
+                float c;
+                float _mfo_inv;
+#if SNOR_MFO1
+                // MFO-1：eps_c == eps（B == E）时把 c*inv 合成单个 rsqrt
+                if (b_h(H, g, 20) > 0.5f) {                 // host 判定 eps_c == eps
+                    float _B = denom + eps_c;
+                    if (!_active) {
+                        c = 1.0f;
+                        _mfo_inv = rsqrtf(fmaxf(_B, 0.0f));
+                    } else {
+#if SNOR_TRUST_SQ
+                        float _dcap = rho * sqrtf(_A);
+#else
+                        float _dcap = dcap;
+#endif
+                        // s_raw = dcap * rsqrt(q_c + eps_c*B)；与 cap_max 截断结合：
+                        // s = min(s_raw, cap_max*rsqrt(B))
+                        float _s_raw = _dcap * rsqrtf(fmaxf(q_clip + eps_c * _B, 0.0f));
+                        float _s_cap = cap_max * rsqrtf(fmaxf(_B, 0.0f));
+                        c = 1.0f;
+                        _mfo_inv = fminf(_s_raw, _s_cap);
+                    }
+                } else
+#endif
+                {
+#if SNOR_TRUST_SQ
+                    c = _active ? rho * sqrtf(_A) * rsqrtf(fmaxf(m_u + eps_c, 0.0f)) : 1.0f;
+#else
+                    c = _active ? dcap * rsqrtf(fmaxf(m_u + eps_c, 0.0f)) : 1.0f;
+#endif
+                    c = fminf(c, cap_max);
+                    _mfo_inv = rsqrtf(fmaxf(denom + eps, 0.0f));
+                }
 #if SNOR_ALERT_XMUL
                 float alert = (sat_m > tau_s &&
                                v_raw_n + eps > tau_h * fmaxf(v_opt_n + eps, eps))
@@ -474,7 +529,7 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
 #endif
                 c *= s_alpha * (1.0f - 0.5f * alert);
                 cf[b * 2] = c;
-                cf[b * 2 + 1] = rsqrtf(fmaxf(denom + eps, 0.0f));
+                cf[b * 2 + 1] = _mfo_inv;
                 if (diag_on) bstore_bf(diag, total_blocks + b, q_raw);  // raw_energy BF16
             } else {
                 cf[b * 2] = -1.0f;  // sentinel: skip update
@@ -729,15 +784,53 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
                 // 非激活分支因此不再需要独立的 sqrt（rw 只为 dcap 服务）。
                 float _A = fmaxf(rw2m + b_h(H, g, 18), kappa * kappa * rg * rg);
                 float _dcap2 = rho * rho * _A;
-                float c = (m_u <= _dcap2) ? 1.0f
-                                          : rho * sqrtf(_A) * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
 #else
                 float rw = sqrtf(fmaxf(rw2m + b_h(H, g, 18), 0.0f));
                 float dcap = rho * fmaxf(rw, kappa * rg);
-                float c = (m_u <= dcap * dcap) ? 1.0f
-                                               : dcap * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
+                float _dcap2 = dcap * dcap;
 #endif
-                c = fminf(c, cap_max);
+#if SNOR_MFO2
+                // MFO-2：m_u <= dcap^2 <=> q_c <= dcap^2 * B（B>0 由 fmaxf(d_safe) 保证）
+                bool _active = (q_clip > _dcap2 * (denom + eps_c));
+#else
+                bool _active = (m_u > _dcap2);
+#endif
+                // c 与 _mfo_inv 必须声明在 #if 之外：关闭 MFO1 时下面的
+                // 回滚分支仍要写它们，否则 -DSNOR_MFO1=0 直接编译失败
+                // （实测 undeclared identifier 'c'）。
+                float c;
+                float _mfo_inv;
+#if SNOR_MFO1
+                // MFO-1：eps_c == eps（B == E）时把 c*inv 合成单个 rsqrt
+                if (b_h(H, g, 20) > 0.5f) {                 // host 判定 eps_c == eps
+                    float _B = denom + eps_c;
+                    if (!_active) {
+                        c = 1.0f;
+                        _mfo_inv = rsqrtf(fmaxf(_B, 0.0f));
+                    } else {
+#if SNOR_TRUST_SQ
+                        float _dcap = rho * sqrtf(_A);
+#else
+                        float _dcap = dcap;
+#endif
+                        // s_raw = dcap * rsqrt(q_c + eps_c*B)；与 cap_max 截断结合：
+                        // s = min(s_raw, cap_max*rsqrt(B))
+                        float _s_raw = _dcap * rsqrtf(fmaxf(q_clip + eps_c * _B, 0.0f));
+                        float _s_cap = cap_max * rsqrtf(fmaxf(_B, 0.0f));
+                        c = 1.0f;
+                        _mfo_inv = fminf(_s_raw, _s_cap);
+                    }
+                } else
+#endif
+                {
+#if SNOR_TRUST_SQ
+                    c = _active ? rho * sqrtf(_A) * rsqrtf(fmaxf(m_u + eps_c, 0.0f)) : 1.0f;
+#else
+                    c = _active ? dcap * rsqrtf(fmaxf(m_u + eps_c, 0.0f)) : 1.0f;
+#endif
+                    c = fminf(c, cap_max);
+                    _mfo_inv = rsqrtf(fmaxf(denom + eps, 0.0f));
+                }
 #if SNOR_ALERT_XMUL
                 float alert = (sat_m > tau_s &&
                                v_raw_n + eps > tau_h * fmaxf(v_opt_n + eps, eps))
@@ -748,7 +841,7 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
 #endif
                 c *= s_alpha * (1.0f - 0.5f * alert);
                 cf[b * 2] = c;
-                cf[b * 2 + 1] = rsqrtf(fmaxf(denom + eps, 0.0f));
+                cf[b * 2 + 1] = _mfo_inv;
                 vo[b] = v_opt_n;
                 bstore_bf(vr, b, v_raw_n);
                 tp[b] = T;
@@ -1211,15 +1304,53 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                 // 非激活分支因此不再需要独立的 sqrt（rw 只为 dcap 服务）。
                 float _A = fmaxf(rw2m + b_h(H, g, 18), kappa * kappa * rg * rg);
                 float _dcap2 = rho * rho * _A;
-                float c = (m_u <= _dcap2) ? 1.0f
-                                          : rho * sqrtf(_A) * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
 #else
                 float rw = sqrtf(fmaxf(rw2m + b_h(H, g, 18), 0.0f));
                 float dcap = rho * fmaxf(rw, kappa * rg);
-                float c = (m_u <= dcap * dcap) ? 1.0f
-                                               : dcap * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
+                float _dcap2 = dcap * dcap;
 #endif
-                c = fminf(c, cap_max);
+#if SNOR_MFO2
+                // MFO-2：m_u <= dcap^2 <=> q_c <= dcap^2 * B（B>0 由 fmaxf(d_safe) 保证）
+                bool _active = (q_clip > _dcap2 * (denom + eps_c));
+#else
+                bool _active = (m_u > _dcap2);
+#endif
+                // c 与 _mfo_inv 必须声明在 #if 之外：关闭 MFO1 时下面的
+                // 回滚分支仍要写它们，否则 -DSNOR_MFO1=0 直接编译失败
+                // （实测 undeclared identifier 'c'）。
+                float c;
+                float _mfo_inv;
+#if SNOR_MFO1
+                // MFO-1：eps_c == eps（B == E）时把 c*inv 合成单个 rsqrt
+                if (b_h(H, g, 20) > 0.5f) {                 // host 判定 eps_c == eps
+                    float _B = denom + eps_c;
+                    if (!_active) {
+                        c = 1.0f;
+                        _mfo_inv = rsqrtf(fmaxf(_B, 0.0f));
+                    } else {
+#if SNOR_TRUST_SQ
+                        float _dcap = rho * sqrtf(_A);
+#else
+                        float _dcap = dcap;
+#endif
+                        // s_raw = dcap * rsqrt(q_c + eps_c*B)；与 cap_max 截断结合：
+                        // s = min(s_raw, cap_max*rsqrt(B))
+                        float _s_raw = _dcap * rsqrtf(fmaxf(q_clip + eps_c * _B, 0.0f));
+                        float _s_cap = cap_max * rsqrtf(fmaxf(_B, 0.0f));
+                        c = 1.0f;
+                        _mfo_inv = fminf(_s_raw, _s_cap);
+                    }
+                } else
+#endif
+                {
+#if SNOR_TRUST_SQ
+                    c = _active ? rho * sqrtf(_A) * rsqrtf(fmaxf(m_u + eps_c, 0.0f)) : 1.0f;
+#else
+                    c = _active ? dcap * rsqrtf(fmaxf(m_u + eps_c, 0.0f)) : 1.0f;
+#endif
+                    c = fminf(c, cap_max);
+                    _mfo_inv = rsqrtf(fmaxf(denom + eps, 0.0f));
+                }
 #if SNOR_ALERT_XMUL
                 float alert = (sat_m > tau_s &&
                                v_raw_n + eps > tau_h * fmaxf(v_opt_n + eps, eps))
@@ -1229,7 +1360,7 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
 #endif
                 c *= s_alpha * (1.0f - 0.5f * alert);
-                cf[b * 2] = c; cf[b * 2 + 1] = rsqrtf(fmaxf(denom + eps, 0.0f));
+                cf[b * 2] = c; cf[b * 2 + 1] = _mfo_inv;
                 vo[b] = v_opt_n; bstore_bf(vr, b, v_raw_n); tp[b] = T;
                 if (diag_on) bstore_bf(diag, total_blocks + b, q_raw);
                 s_c = c; s_inv = cf[b * 2 + 1];

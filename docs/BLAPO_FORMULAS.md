@@ -136,6 +136,28 @@ c = 1                                                if m_u ≤ Δ_cap²
 c = min(c, cap_max)
 ```
 
+**But `c` is never used alone.** Step 6 multiplies it by the preconditioner
+`inv = rsqrt(v̂_o + 2ε)`, and the pair only ever appears as the product
+`s = c·inv`. Writing `B = v̂_o + ε + ε_c` (the trust denominator) and
+`E = v̂_o + 2ε` (the preconditioner denominator), the active branch is
+
+```
+s_active = Δ_cap · rsqrt(m_u + ε_c) · rsqrt(E)
+         = Δ_cap · rsqrt( E · (q_c/B + ε_c) )
+         = Δ_cap · sqrt( B / (E · (q_c + ε_c·B)) )        ← general, still has a division
+```
+
+and when **`ε_c == ε`** (so `B == E` and the `B/E` cancels) it collapses to a
+single reciprocal square root:
+
+```
+s_active = Δ_cap · rsqrt( q_c + ε_c·B )        with cap:  min(s_active, cap_max·rsqrt(B))
+s_inactive = rsqrt(B)
+```
+
+This is MFO-1 below. The cancellation requires `ε_c == ε`, which is a
+per-group runtime property, not a global assumption — see A.11.
+
 Reading: `m_u` is the normalised magnitude of the proposed update. `Δ_cap` is
 how large an update this block is allowed to take, measured against the block's
 own weight scale and against the group norm. If the proposal is inside the
@@ -218,6 +240,8 @@ reference, not a hand argument.
 | `SNOR_TRUST_SQ` | trust radius in the squared domain: `A = max(rw2+ε_w, κ²r_g²)`, compare `m_u ≤ ρ²A`, activate with `ρ·√A·rsqrt(m_u+ε_c)` | `Δ_cap = ρ·√A` for `A ≥ 0`, so `Δ_cap² = ρ²A`; the inactive branch then needs no `sqrt` at all | `max_abs = 0.000e+00` over 10 steps | none |
 | `SNOR_INE_EXCL` | `atomicAdd` → exclusive `store` into `S_partial[g, wid]`, and the reduce kernel no longer clears it | when `gridDim.x == W` each slot has exactly one writer and is overwritten every valid step | INE exactness identical to the pre-change binary (7.812e-03 / 2.234e-07 fp32, same digits) | none |
 | `SNOR_INE_TOUCHED` | reduce only the groups a CTA actually wrote, instead of all 8 | untouched groups contribute exactly `0` | same as above | none |
+| `SNOR_MFO2` | trust activation judged as `q_c > Δ_cap²·B` instead of `m_u > Δ_cap²` | `m_u = q_c/B`, so `m_u ≤ Δ_cap² ⇔ q_c ≤ Δ_cap²·B` for `B > 0` (`B ≥ ε > 0` holds) | `max_abs = 0.000e+00`, 12 configs, plus a forced-active run (`ρ=1e-6`) | none |
+| `SNOR_MFO1` | merge `c` and `inv` into one `s = c·inv`: active branch becomes `Δ_cap·rsqrt(q_c + ε_c·B)` with `min(·, cap_max·rsqrt(B))`, inactive `rsqrt(B)` | `Δ_cap·rsqrt(m_u+ε_c)·rsqrt(B) = Δ_cap·rsqrt(q_c+ε_c·B)` **iff** `B == E`, i.e. `ε_c == ε`. Host checks equality per group into `hyper[20]`; on mismatch the kernel falls back to the two-rsqrt path (the general form still contains a division) | `max_abs = 0.000e+00`, 12 configs incl. `ε_c≠ε` fallback, plus forced-active | none |
 
 **On the speed column:** a 20-step double-order A/B on URSA-0.6B put the
 optimizer step at 0.0208–0.0212 s for every variant, against a run-to-run noise
@@ -394,6 +418,26 @@ c = min(c, cap_max)
 幅度，参照它自身的权重尺度与组范数。想走的在 trust radius 内则缩放恰为 1
 （不衰减）；超出则按 `Δ_cap / sqrt(m_u)` 缩下来。
 
+**但 `c` 从来不单独使用。** 第六步会把它乘上预条件 `inv = rsqrt(v̂_o + 2ε)`，
+两者只以乘积 `s = c·inv` 的形式出现。记 `B = v̂_o + ε + ε_c`（trust 分母）、
+`E = v̂_o + 2ε`（预条件分母），激活分支为
+
+```
+s_active = Δ_cap · rsqrt(m_u + ε_c) · rsqrt(E)
+         = Δ_cap · rsqrt( E · (q_c/B + ε_c) )
+         = Δ_cap · sqrt( B / (E · (q_c + ε_c·B)) )        ← 一般式，仍含除法
+```
+
+而当 **`ε_c == ε`**（此时 `B == E`，`B/E` 约掉）时，它塌缩成单个平方根倒数：
+
+```
+s_active   = Δ_cap · rsqrt( q_c + ε_c·B )      带上限：  min(s_active, cap_max·rsqrt(B))
+s_inactive = rsqrt(B)
+```
+
+这就是下面的 MFO-1。约分的前提是 `ε_c == ε`，而这是**按参数组的运行时属性**，
+不是全局假设——见 B.11。
+
 ## B.7 第五步 —— 饱和 / 能量告警
 
 ```
@@ -464,6 +508,8 @@ S_g ← Σ_{i ∈ g} stored(w_i')²
 | `SNOR_TRUST_SQ` | trust radius 平方域化：`A = max(rw2+ε_w, κ²r_g²)`，比较 `m_u ≤ ρ²A`，激活分支用 `ρ·√A·rsqrt(m_u+ε_c)` | `A ≥ 0` 时 `Δ_cap = ρ·√A`，故 `Δ_cap² = ρ²A`；非激活分支因此完全不需要 `sqrt` | 10 步 `max_abs = 0.000e+00` | 无 |
 | `SNOR_INE_EXCL` | `atomicAdd` → 对 `S_partial[g, wid]` 独占 `store`，且 reduce kernel 不再清零 | `gridDim.x == W` 时每个槽位唯一写入者，且每个有效步都被覆盖 | INE 精确性与改动前二进制**逐位相同**（fp32 7.812e-03 / 2.234e-07，数字完全一致） | 无 |
 | `SNOR_INE_TOUCHED` | 只归约 CTA 真正写过的组，不再无脑跑 8 组 | 未触及的组贡献恰为 `0` | 同上 | 无 |
+| `SNOR_MFO2` | trust 激活判据改为 `q_c > Δ_cap²·B`，不再算 `m_u > Δ_cap²` | `m_u = q_c/B`，故 `B > 0` 时 `m_u ≤ Δ_cap² ⇔ q_c ≤ Δ_cap²·B`（`B ≥ ε > 0` 恒成立） | `max_abs = 0.000e+00`，12 组配置 + 一次强制激活（`ρ=1e-6`） | 无 |
+| `SNOR_MFO1` | 把 `c` 与 `inv` 合成单个 `s = c·inv`：激活分支变成 `Δ_cap·rsqrt(q_c + ε_c·B)` 再 `min(·, cap_max·rsqrt(B))`，非激活为 `rsqrt(B)` | `Δ_cap·rsqrt(m_u+ε_c)·rsqrt(B) = Δ_cap·rsqrt(q_c+ε_c·B)` **当且仅当** `B == E` 即 `ε_c == ε`。host 按组判等写入 `hyper[20]`；不等时 kernel 回落到双 rsqrt 原路径（一般式仍含除法，无收益） | `max_abs = 0.000e+00`，12 组含 `ε_c≠ε` 回落 + 强制激活 | 无 |
 
 **关于"速度"这一列**：URSA-0.6B 上 20 步双序 A/B，所有变体的优化器步时都落在
 0.0208–0.0212 s，而运行间噪声底是 1.4–6.9%，还出现过一个 0.039 s 的热漂移离群点。

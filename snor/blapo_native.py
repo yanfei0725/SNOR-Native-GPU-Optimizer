@@ -428,6 +428,11 @@ class NativeBlapoPlan:
                 # slot 19: wd == 0 的精确标志（供 kernel 跳过 a_g 乘法）。
                 # 只认严格等于 0，绝不把"很小的 wd"当零。
                 1.0 if wd == 0.0 else 0.0,
+                # slot 20: eps_c == eps 的精确标志（供 MFO-1 合并 c*inv）。
+                # MFO-1 的等价性只在 B == E 即 eps_c == eps 时成立；不等时
+                # 一般式仍含除法，没有收益，kernel 自动回落到原路径。
+                # eps 不随 lr 变化，所以只在 _init_hyper 写一次，不进 refresh_hyper。
+                1.0 if float(g["eps_c"]) == float(g["eps"]) else 0.0,
             ]
             for j, v in enumerate(vals):
                 h[gid * _H_STRIDE + j] = v
