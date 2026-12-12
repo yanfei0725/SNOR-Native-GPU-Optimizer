@@ -76,6 +76,26 @@ Weight: the champion lowpass-hybrid teacher `Wan5B_fastwan_m85.safetensors` (**5
 | `v_raw`, `update_rms`, `raw_energy` | BF16 storage (EMA still accumulated in FP32) |
 | Descriptor indices / pointers | INT32 / INT64 |
 
+### SRUA — no full FP32 master / 不使用全量 FP32 master
+
+BF16 small-scalar gates (e.g. `s_gain`, `r_gain`, `h_gain`, …) lose sub-ULP updates to rounding:
+after threshold warm-up they freeze exactly (measured 0/7 gates changing over 100 steps).
+SRUA keeps only a 4-byte FP32 quantization residual per registered gate — **not** a full master —
+so `w_eff = FP32(w) + r` accumulates continuously while forward still reads BF16:
+`z = FP32(w) + r - Δ; w_new = BF16(z); r_new = z - FP32(w_new)`.
+Main matrices keep the unmodified native kernel (zero state, zero cast). BLAPO math is unchanged;
+only the final write-back precision differs. Default on (`SNOR_PRECISION_MODE=selective_master`),
+explicit rollback `SNOR_PRECISION_MODE=native`. Checkpoint carries residuals with version/shape/name
+validation. 17 blocking tests PASS, including a controlled comparison (old 0/7 changed vs SRUA 7/7).
+Performance delta is below microbenchmark noise and is **not** claimed as a speedup.
+Full spec: `docs/SRUA_PRECISION.md`.
+
+BF16 小标量 gate 的亚 ULP 更新会被舍入吞掉（实测阈值收敛后 100 步 0/7 冻结）。SRUA 只为每个
+注册的 gate 保存 4 字节 FP32 量化残差——**不是全量 master**——使有效参数在 FP32 域连续累积、
+前向仍读 BF16。主干矩阵走未改动的 native kernel（零额外状态、零 cast），BLAPO 公式不变，仅
+改最终写回精度。默认开启，可显式回滚；checkpoint 带残差并校验版本/形状/名字。17 项阻断测试
+全 PASS，含 gate 冻结对照（旧 0/7 vs SRUA 7/7）。性能差异低于噪声，不宣称加速。详见文档。
+
 ### Quick start
 
 ```python

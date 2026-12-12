@@ -262,6 +262,10 @@ class NativeBlapoPlan:
             for p in g["params"]:
                 if not p.requires_grad:
                     continue
+                # SRUA: 被注册的小标量参数交给 Python SRUA 路径处理，
+                # native kernel 完全不碰（避免 BF16 亚 ULP 写回丢失）。
+                if id(p) in getattr(opt, "_srua_ids", set()):
+                    continue
                 if device is None:
                     device = p.device
                 k = self._block_count(p, block_min, ratio)

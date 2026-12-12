@@ -122,7 +122,9 @@ class BLAPO(Optimizer):
         lion_branches: bool = False,
         smooth_bound: bool = False,
         host_progress: bool = True,
+        param_names: Optional[Dict[int, str]] = None,
     ):
+        self._param_names = dict(param_names or {})
         if lr < 0 or not 0.0 < beta < 1.0:
             raise ValueError("BLAPO requires lr>=0 and 0<beta<1")
         if c_g <= 1.0:
@@ -146,6 +148,24 @@ class BLAPO(Optimizer):
             group_name="generic",
         )
         super().__init__(params, defaults)
+        # ---- SRUA: selective residual update accumulator (precision fix) ----
+        # param_names: optional {id(param): name} supplied by make_optimizer.
+        # Without names we cannot classify gates, so SRUA stays off (safe).
+        try:
+            from .srua import SRUAManager
+        except ImportError:
+            from srua import SRUAManager
+        self._srua = SRUAManager()
+        self._srua_ids = set()
+        if self._srua.enabled and getattr(self, "_param_names", None):
+            named = [(self._param_names[id(p)], p)
+                     for g in self.param_groups for p in g["params"]
+                     if id(p) in self._param_names]
+            self._srua.register(named)
+            self._srua_ids = set(self._srua.residuals.keys())
+            if self._srua_ids:
+                print(f"[srua] enabled: {len(self._srua_ids)} params, "
+                      f"{self._srua.summary()['residual_bytes']} B residual", flush=True)
         self.applied_steps = 0
         self.n_skipped = 0
         self.wd_clamps = 0
@@ -274,11 +294,40 @@ class BLAPO(Optimizer):
         return sums / counts.clamp_min(1).to(sums.dtype)
 
     @torch.no_grad()
+    def _srua_step(self):
+        """对 SRUA 注册参数：算 BLAPO delta（FP32）-> SRUA 残差写回。"""
+        try:
+            from .srua import srua_scalar_delta
+        except ImportError:
+            from srua import srua_scalar_delta
+        # 按 group 计算 r_group（仅用该组的 SRUA 参数，精度语义变更已记录）
+        for gid, group in enumerate(self.param_groups):
+            gated = [p for p in group["params"]
+                     if id(p) in self._srua_ids and p.grad is not None]
+            if not gated:
+                continue
+            ss = sum(float(p.detach().float().square().sum()) for p in gated)
+            cnt = sum(p.numel() for p in gated)
+            r_group = (ss / max(cnt, 1)) ** 0.5
+            for p in gated:
+                delta = srua_scalar_delta(p, group, self.state[p],
+                                          r_group, self.applied_steps)
+                self._srua.apply_delta(p, delta)
+                self.last_update_ratio[id(p)] = torch.ones((), device=p.device)
+
+    @torch.no_grad()
     def step(self, closure=None):
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+
+        # ---- SRUA: 对注册的小标量参数做精度保持写回 ----
+        # 两条路径共用：这些 gate 已从 native plan 排除（kernel 不碰），
+        # 也在 Python 参考主循环里被跳过。必须在此统一调用一次，否则
+        # SNOR_R4_NATIVE=0 时 gate 两条路径都不更新（T7 冻结的根因）。
+        if self._srua_ids:
+            self._srua_step()
 
         # ---- native HIP path: Python is glue only ----
         # Plan is pre-built at __init__ (cold-start elimination); no allocation,
@@ -339,6 +388,9 @@ class BLAPO(Optimizer):
             ss = None
             cnt = 0
             for p in group["params"]:
+                # SRUA 参数由 _srua_step 单独处理，Python 参考路径不得重复更新
+                if id(p) in self._srua_ids:
+                    continue
                 if p.grad is None or not p.requires_grad:
                     continue
                 w = p.detach().float().reshape(-1)
@@ -349,6 +401,9 @@ class BLAPO(Optimizer):
                 else torch.sqrt(torch.tensor(eps_w, device=self._default_device()))
 
             for p in group["params"]:
+                # SRUA 参数由 _srua_step 单独处理，Python 参考路径不得重复更新
+                if id(p) in self._srua_ids:
+                    continue
                 if p.grad is None or not p.requires_grad:
                     continue
                 gf = p.grad.float().reshape(-1)
@@ -484,14 +539,22 @@ class BLAPO(Optimizer):
         sd = super().state_dict()
         sd["_native"] = (self._native_plan.native_state_dict()
                          if self._native_plan is not None else {})
+        sd["_srua"] = self._srua.state_dict()
         return sd
 
     def load_state_dict(self, state_dict):
         sd = dict(state_dict)
         nat = sd.pop("_native", None)
+        srua_sd = sd.pop("_srua", None)
         super().load_state_dict(sd)
         if nat and self._native_plan is not None:
             self._native_plan.load_native_state(nat)
+        # 旧 ckpt 没有 _srua：SRUA 从 r=0 迁移（不能找回历史被吞掉的更新）
+        if srua_sd:
+            self._srua.load_state_dict(srua_sd)
+        elif self._srua.enabled and self._srua_ids:
+            print("[srua] legacy ckpt: residual initialized to 0 "
+                  "(lost sub-ULP updates cannot be recovered)", flush=True)
 
     def _default_device(self):
         for g in self.param_groups:

@@ -132,3 +132,16 @@ A/B 口径：同一 DLL 构建、同 shape `(1024,)/(64,512)/(256,128)`、同 se
 old `0.02114 s`（噪声 0.523%）vs new `0.02118 s`（噪声 1.439%），差 **+0.19%，低于噪声**。
 数据：`data/ab_p0p1_dll_20261213_{old,new}.json`；脚本：`snor/tests/ab_p0p1_dll_20261213.py`。
 **不得把这两项当作优化成果宣称。**
+
+## 9. SRUA 精度语义（2026-12-13，默认开）
+
+`SNOR_PRECISION_MODE=selective_master`（默认）：对注册的小标量 gate
+（`DEFAULT_SUFFIXES` 匹配且 `numel<=4`）改最终写回精度，SNOR 公式本体不变：
+`z = FP32(w) + r - Δ; w_new = BF16(z); r_new = z - FP32(w_new)`。
+有效参数 `w_eff = FP32(w)+r`，前向仍读 BF16。`r` 进 `state_dict()["_srua"]`，
+带 version/name/shape 校验。`SNOR_PRECISION_MODE=native` 回滚为 BF16 直写、不分配 residual。
+native plan 在构建时排除注册 gate，kernel 不碰；`_srua_step()` 在 native/Python 两路径
+统一调用一次（Python 参考主循环跳过注册参数避免重复更新）。
+注意阈值冷启动：`T` 从 `t_min=1e-8` 经 `delta_rate=0.05` 爬到稳态约需 300 步，
+前 100 步 gate 不动是阈值爬升而非舍入，测试必须预热（见 `docs/SRUA_PRECISION.md` T7）。
+口径：不宣称性能加速（微基准噪声 47–61% >> 臂间差）；真实开销须端到端测。
