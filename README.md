@@ -91,7 +91,7 @@ In the NextGen trainer: `PYRAGATE_NG_R4_BLAPO=1 python -m nextgen.train ...` (na
 
 - Windows ROCm: prebuilt `snor/native/*.dll`, raw HIP + ctypes FFI (no pybind).
 - WSL/Linux ROCm: build with `build_snor_native.py`.
-- CUDA backend: not implemented (interface reserved).
+- CUDA backend: source implemented (`snor/native/blapo_cuda.cu` + `snor/cuda_backend.py`) with three launch profiles (SM 8.6 / 8.9 / 12.0), fused BLAPO+INE, hierarchical reduction, and native state in `state_dict`. **This machine is AMD ROCm with no NV GPU / CUDA Toolkit, so the kernels have never been compiled or benchmarked** — see `docs/CUDA_BACKEND_STATUS.md`. Build: `python snor/native/build_blapo_cuda.py`; `--ci-check` verifies all three architectures with cuobjdump.
 - Kernel binary identity is version-checked on load (`snor_blapo_version`, v5 + ABI 20261214) to refuse stale/incompatible DLLs; v4 binaries are accepted only for explicit rollback.
 
 ### Validation
@@ -200,7 +200,7 @@ opt.step()
 
 - Windows ROCm：预编译 `snor/native/*.dll`，原生 HIP + ctypes FFI（不用 pybind）。
 - WSL/Linux ROCm：用 `build_snor_native.py` 编译。
-- CUDA 后端：尚未实现（接口已预留）。
+- CUDA 后端：源码已实现（`snor/native/blapo_cuda.cu` + `snor/cuda_backend.py`），三档 launch profile（SM 8.6 / 8.9 / 12.0）、fused BLAPO+INE、分层归约、native 状态进 `state_dict`。**本机是 AMD ROCm，无 NV GPU / CUDA Toolkit，kernel 从未编译或实测**——见 `docs/CUDA_BACKEND_STATUS.md`。构建：`python snor/native/build_blapo_cuda.py`，`--ci-check` 用 cuobjdump 校验三架构。
 - kernel 二进制在加载时校验版本身份（`snor_blapo_version`，v5 + ABI 20261214），拒绝过期/不兼容的 DLL；v4 二进制仅在显式回滚时接受。
 
 ### 验证

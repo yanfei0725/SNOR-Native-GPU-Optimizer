@@ -1,0 +1,114 @@
+# SNOR / BLAPO / INE 共享数值契约（source of truth）
+
+> 生成日期 2026-12-12。本文件从**实际源码**提取，不是从文档回忆。
+> 来源：`snor/r4_blapo.py`（Python 参考）、`snor/blapo_native.py`（native plan）、
+> `snor/native/blapo_ffi.cpp`（HIP kernel）、`snor/tests/test_*_parity.py`（容差）。
+> 规则：任何后端（HIP / CUDA / Python）改动都不得改变本文件的公式定义；
+> 要改公式必须先改本文件并给出双序 A/B 证据。
+
+## 1. 符号与默认值
+
+| 符号 | 默认 | 含义 |
+|---|---|---|
+| lr | 1e-3 | 学习率 |
+| beta | 0.95 | β_o0 = β_r0 = beta |
+| eps / eps_w / eps_c / d_safe | 1e-8 | 数值下限 |
+| wd | 0 | 权重衰减 |
+| rho | 1 | trust radius 系数 |
+| cap_max | 1 | clip scale 上限 |
+| block_min | 1024 | block 最小元素数 |
+| block_ratio | 1 | 2D block  harmonic 比例 |
+| chunk_size | 4096 | ffn 组 chunk |
+| c_g / c_r | 1.2 / 1.0 | 阈值系数 |
+| delta_rate | 0.05 | 阈值变化速率上限 |
+| threshold_max | 1e3 | T 上限 |
+| t_min | 1e-8 | T 下限 |
+| kappa | 0.05 | delta_cap floor |
+| beta_min / beta_max | 1e-4 / 0.9999 | 动态 β clamp |
+| tau_s / tau_h | 0.2 / 1.5 | saturation / h 告警阈值 |
+| alpha | 1 | native 分支系数 |
+
+衰减因子：`a_g = exp(-lr*wd)`（exp_weight_decay）否则 `1-lr*wd`，并 `clamp(a_g,0,1)`。
+
+Group RMS：`r_g = sqrt(mean_{i in g}(w_i^2) + eps_w)`。
+Block 尺寸：2D `k = max(block_min, ceil(ratio*(m*r)/(m+r)))`；1D `k = max(block_min, n)`；`nblocks=ceil(n/k)`。
+
+## 2. BLAPO 单步更新（Python 参考，r4_blapo.py L316-460）
+
+1. 旧 d 门控阈值：
+   `vhat_o = v_opt / max(d_opt, d_safe)`, `vhat_r = v_raw / max(d_raw, d_safe)`
+   `T_init = max(t_min, kappa*r_g)`
+   `T_base = c_g*sqrt(vhat_o + eps)`
+   `T_target = min(threshold_max, max(T_base, c_r*sqrt(vhat_r+eps), T_init))`
+   rate-limit：`T = T_target>T_prev ? min(T_target, T_prev*(1+delta_rate)) : max(T_target, T_prev*(1-delta_rate))`，再 `clamp(T,t_min,threshold_max)`。
+
+2. per-block 统计（FP32 tree reduction，按 `valid = isfinite(g) & isfinite(w)` 门控）：
+   `g_c = clamp(g, -T[idx], T[idx])`
+   `q_clip = mean(g_c^2)`, `q_raw = mean(g^2)`, `rw2 = mean(w^2)`, `sat = mean(|g|>T)`。
+
+3. 动态 β（adaptive_beta；native 当前不启用该候选）：
+   `rb = |ln(max(q_clip,eps)/max(v_opt,eps))|`
+   `beta_o = clamp((beta_o0-beta_min)*exp(-2*rb)+beta_min, beta_min, beta_max)`，β_r 同式。
+
+4. 状态更新（顺序不可变，全部 valid 门控）：
+   `v_opt <- beta_o*v_opt + (1-beta_o)*q_clip`
+   `v_raw <- beta_r*v_raw + (1-beta_r)*q_raw`   （**存储 dtype：Python fp32 / native bf16**）
+   `d_opt <- beta_o*d_opt + (1-beta_o)`
+   `d_raw <- beta_r*d_raw + (1-beta_r)`
+
+5. clip scale：
+   `vhat = v_opt / max(d_opt_new, d_safe)`, `denom = vhat + eps`
+   `m_u = q_clip/(denom+eps_c)`, `rw = sqrt(rw2+eps_w)`
+   `delta_cap = rho*max(rw, kappa*r_g)`
+   `c = where(m_u <= delta_cap^2, 1, delta_cap*rsqrt(m_u+eps_c))`，clamp 上限 cap_max
+   `use_trust_ratio=True` 时强制 `c = clamp(delta_cap*rsqrt(m_u+eps_c), max=cap_max)`（**native 未实现，静默忽略——已知分歧，CUDA 必须显式支持或显式拒绝**）
+   `h=(v_raw+eps)/(v_opt+eps)`, `alert = 1{sat>tau_s and h>tau_h}`
+   `c *= alpha*(1-0.5*alert)`
+
+6. 权重更新：
+   `inv = rsqrt(denom+eps)`, `u = g_c*inv[idx]`
+   `smooth_bound` 候选：`u /= sqrt(1+(u/(smooth_k*sqrt(m_u)+eps))^2)`
+   `w_new = a_g*w - lr*c[idx]*u`；invalid 位置保留旧 w。
+
+候选（Python-only，打开即禁用 native，无 parity 保证）：`relative_eps`、`hybrid_rank1`、`beta_schedule`、`lion_branches`、`smooth_bound`、`exp_weight_decay`。
+
+参数组语义（`build_blapo_groups`，构造时固定，无逐步重分区）：embedding(block_min>=4096, c_g*1.2, tau_s=.5, tau_h=2)、norm(block_min>=1024, kappa*2, beta_o=.95, beta_r=.9)、attention(tau_s=.2, tau_h=1.5)、ffn(block_min>=2048, chunk_size>=4096)、output / aux / generic。
+
+## 3. INE（Incremental Norm Engine）
+
+真实实现：`blapo_ffi.cpp` L770-1135 + `blapo_native.recalib`。
+
+* 初始化：`S_g <- sum_{i in g} w_i^2`（一次全扫描 `blapo_rg_reset` + tile + final，或 tiled 变体），`r_g <- sqrt(S_g/N_g + eps_w)`。
+* 每步：读上一步缓存 `r_g` 做 trust bound；写回 `w_{t+1}` 时，CTA 内寄存器累加 `tacc[g] += stored(w_{t+1})^2`（**stored 指施加实际存储 dtype 的舍入，否则漂移**）；level-1 每 CTA block-sum 后 `atomicAdd(S_partial[g*W+wid], ...)`, W=worker 数<=512；level-2 `blapo_ine_reduce` 求和得 `S_group[g]`、`rgroup[g]=sqrt(S_g/N_g+eps_w)`，并清零 `S_partial`。
+* finite-skip：per-block 跳过时 `nw=wv`，partial 仍为 `stored(w)^2`，缓存一致；global gate 开启时 reduce/update 直接 return，保留缓存。
+* 重校准仅两个触发点：首步 `_ine_ready=False` 自动 `recalib()`；外部修改权重（ckpt load / EMA swap / 插值 / 参数组变化）显式 `plan.recalib(ext)`。**无周期性刷新。**
+
+## 4. 状态布局（native plan）
+
+FP32 arena（单连续 tensor，256 元素对齐，切片视图):
+`v_opt[NB]`, `T[NB]`, `coef[2NB](c,inv)`, `d_opt[G]`, `d_raw[G]`, `d_opt_next[G]`, `d_raw_next[G]`, `hyper[G*24]`, `rsum[G]`, `rcount[G]`, `rgroup[G]`, `S_group[G]`, `S_partial[G*W]`.
+BF16 arena: `v_raw[NB]`, `diag[2NB]`（diag_on 时；`diag[b]=update_rms`, `diag[NB+b]=raw_energy`；否则 diag 别名 v_raw）。
+其他 device 张量：`ptrs_t int64[NB*6]`, `idxs_t int32[count*6]`, `gfirst_t/group_cta_t/counter_t int32[G]`, `tile_desc_t int32[tiles*4]`, `_zero_grad_buf fp32[max_n]`, `floats_t fp32[1]`（unused）。
+
+**已知缺口**：`BLAPO/NativeBlapoPlan` 没有覆写 `state_dict/load_state_dict`，native 状态在 plan 内而非 `Optimizer.state`，所以不进 optimizer state_dict。Python 参考路径把 v_opt/v_raw/d_opt/d_raw/T/update_rms/raw_energy/flags（均 fp32, shape(nblocks,)）写进 `self.state[p]`，可随默认 state_dict 序列化，但两路径布局不兼容。CUDA 后端必须补上可序列化状态。
+
+## 5. dispatch 与 launch（HIP 现状）
+
+后端 `backends.py`：`hip -> native_adafactor._get_ext`（cpp_extension）；`cuda -> NotImplementedError`。BLAPO 不走 registry，`blapo_native._get_ext()` 用 ctypes 加载 `SNOR_BLAPO_DLL` 或 `snor/native/blapo_ffi.dll`，DLL 版本 `5*1e6+20261214`。
+开关：`SNOR_R4_NATIVE` 默认开 + DLL 存在 + 无 exotic 标志 -> eager plan；`SNOR_INE` 默认开 & `ext.has_ine` -> INE；`SNOR_R4_PATH=auto/small/large`，small 由 `workload.small_workload` 判定（total_params<=1.2e9 & blocks<=6e5 & block_max<=4096 & tensors>=1）且 k<=4096；`SNOR_S_LOWLDS` 默认开；`SNOR_TILED_INIT` 默认开；`SNOR_TILE_SIZE=65536`；`SNOR_GLOBAL_FINITE` 默认关；`BLAPO_WORKERS=512`；`BLAPO_DIAG=0`；`BLAPO_PROFILE=0`。
+launch：`blapo_grid(work)=min(workers|512, work)>=1`；绝大多数 256 线程/CTA。`rg_reset/rg_final/group_d/gf_reset <<<1,64/1>>>`；`rg_tile/s_group_rms/gf_scan <<<grid(count),256>>>`；`block_stats/update/update_ine/s_fused(_ine)/s_fused_ine <<<grid(total_blocks),256>>>`；`rg_tiled <<<grid(tiles),256>>>`；`ine_reduce <<<G,256>>>`。block-sum 用 smem[256] 从 s=128 二叉归约。
+
+## 6. 正确性容差（现有测试契约）
+
+* `test_blapo_native_parity.py`: `torch.allclose(rtol=1e-4, atol=1e-6 bf16 / 1e-7 fp32)`；另报 max_abs/max_rel（clamp_min 1e-6）。dtype fp32+bf16，shape (1024,)/(64,512)/(256,128)，单步 seed 7/11。
+* `test_ine_parity.py`: 对全权重重扫 `max_rel<1e-5`（20 步，fp32/bf16/fp16）；NaN-skip / grad=None / recalib 均 `rel_drift<1e-5`，并校验被污染 block 跳过、健康 block 继续、缓存有限。
+* `test_global_finite_gate.py`: `torch.equal` 逐字节一致（w/S/rg/dopt/draw），无 rtol/atol；ON=全局跳过，OFF=per-block。DDP hook 仅验证 callable。
+* `test_r4_blapo.py`: 功能性 smoke，无容差。
+
+## 7. 不可臆造的未实现项
+
+CUDA kernel 未实现（`load_backend` 明确抛错，`backend_status.cuda_kernel="not_implemented"`）。
+`use_trust_ratio` 在 Python 有分支但 native kernel 未实现且未列入 native 排除项 -> native 静默忽略（真实分歧）。
+DDP/FSDP 全集成仅 design_only；global finite 的 DDP hook 测试未验证真实跳过语义。
+dynamic grid/worker 调优、tile-native、RDNA3 ISA 调优均 deferred。
+`build_snor_native.py`/`_win.py` 编译的是 `snor_adafactor_native`（来自 `snor_adafactor_kernels.cu`），不是 BLAPO；BLAPO DLL 由 `build_blapo_ffi_win.bat` 用 hipcc `--offload-arch=gfx1100` 直接构建。
