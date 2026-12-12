@@ -105,6 +105,59 @@ Workload analyzer: URSA has 310 tensors / 484,111 logical blocks / 1,366 params 
 
 See `ADAPTIVE_EXECUTION.md`, `CONVERGENCE_PROTOCOL.md`, `figures/fig4_small_workload.svg`, `figures/fig5_kernel_profile.svg`, and `data/*adaptive*.json`.
 
+## P0: Incremental Norm Engine (INE, kernel version 5)
+
+The section above describes v4, whose bottleneck is a **full-weight rescan** for group RMS each step (253 ms of a 291 ms URSA step; ~7 GB bf16 reads at full width). v5 introduces **INE**, a shared norm-maintenance subsystem used by BOTH execution paths — not a URSA-only trick:
+
+- **init**: compute `S_g = sum_i w_i^2` once with a full pass.
+- **step**: while the update kernel writes `w_{t+1}` (already in registers), accumulate the **rounded stored** `w_{t+1}^2` into a bounded per-worker partial buffer `S_partial[g*W + wid]`. No extra weight read.
+- **reduce**: `ine_reduce` (G CTAs, one per group) folds the partials into `S_g` and `r_g = sqrt(S_g/N_g + eps_w)` for the next step. Exact, refreshed every step, no approximation, no stale cache.
+
+Layered reduction keeps the partial buffer sized by worker count `W` (<=512), independent of model size — no per-block FP32 buffer. `SNOR_INE=0` rolls back to the unchanged v4 entry points.
+
+### Result: full width 3.49 B (double order, 16 steps)
+
+| Order | v4 (full-scan) | v5 INE | Delta |
+|---|---:|---:|---:|
+| 1 | 1.722 s | 1.614 s | -6.3% |
+| 2 | 1.677 s | 1.601 s | -4.5% |
+| **median** | **1.6995 s** | **1.6075 s** | **-5.41%** |
+
+Max abs loss difference 0.0; peak ~12.86 GB both arms. Regression gate (`INE median <= v4 + 3%`): **PASS**. Full width keeps its ~2x advantage over native Adafactor and is not sacrificed.
+
+### Result: URSA-0.6B small teacher (double order, 20 steps)
+
+| Arm | Order 1 | Order 2 | Median | vs Adafactor |
+|---|---:|---:|---:|---:|
+| Native Adafactor | 0.1128 s | 0.1096 s | 0.1112 s | baseline |
+| v4 BLAPO-S (full-scan) | 0.2890 s | 0.2883 s | 0.2886 s | +159.6% |
+| **v5 INE-S** | **0.0361 s** | **0.0361 s** | **0.0361 s** | **-67.5% (3.08x faster)** |
+
+INE removes the 253 ms full-scan kernel entirely, leaving only the fused update (~36 ms). This is the first result where a complete URSA optimizer step is well below Adafactor. The gain is consistent across both orders and is explained by the kernel profile above, not a measurement artifact.
+
+### Exactness audit (`data/ine_parity_rounded.log`)
+
+| Check | Result |
+|---|---|
+| Step-by-step `S_g` vs full rescan (fp32 / bf16 / fp16, 20 steps) | max_rel 1.1–1.2e-07 |
+| NaN/Inf block skip | cache stays finite, rel_drift 1.19e-07, healthy blocks keep updating |
+| `grad=None` | rel_drift 1.19e-07 |
+| External weight edit + `recalib()` | rel_drift 0 |
+
+**bf16/fp16 correctness**: the norm cache accumulates the value after dtype rounding (`b_stored()`), not the pre-round FP32 result. Tracking the unrounded value makes the cache drift systematically from the stored weights; this was found and fixed before shipping.
+
+### ISA audit (`native/blapo_isa_v5.s`)
+
+- 11 kernels: `amdhsa_private_segment_fixed_size 0` and `amdhsa_enable_private_segment 0` (no scratch spill).
+- 121 `v_fma_f32` instructions (FMA is really emitted).
+- `blapo_s_fused_ine` LDS = 37,908 B — on gfx1100 (64 KB LDS/CU) this caps residency at 1 CTA/CU. Documented as the next occupancy Optimization (P2), not hidden.
+
+See `data/ab_ine_fullwidth_20261212.json`, `data/ab_ursa_ine_20261212.json`, `snor/tests/test_ine_parity.py`.
+
+### Known gap: global finite gate (P4, not yet fixed)
+
+The implementation spec §7 requires a device-global validity flag `F_t` (any non-finite block => skip the *entire* step: params, v/d/T, applied-step unchanged; cross-rank global OR in DDP/FSDP). The kernels currently use a **per-block** sentinel (`cf[b*2] = -1`), so healthy blocks still update when another block is poisoned. This is an all-or-nothing semantic mismatch, tracked as a separate correctness fix; INE keeps weight/state/norm-cache consistent under the current per-block rule (verified above), but the global gate itself is not implemented.
+
 ## Caveats
 
 - 16-step full-width evidence is shorter than a production run; longer training and visual QA are still required before switching the default optimizer.

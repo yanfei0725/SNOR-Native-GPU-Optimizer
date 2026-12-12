@@ -43,18 +43,38 @@ class _CtypesBlapoExt:
         U, I = ctypes.c_ulonglong, ctypes.c_int
         # Binary identity check: refuse stale/incompatible DLL (kernel version,
         # ABI, precision layout must match the Python glue layer).
-        expect_ver = 4 * 1000000 + 20261213
+        # v5 = INE shared incremental norm engine (default). v4 kept loadable
+        # for explicit rollback via SNOR_INE=0 or SNOR_BLAPO_DLL=v4 backup.
+        V4_VER = 4 * 1000000 + 20261213
+        V5_VER = 5 * 1000000 + 20261214
         if hasattr(self._dll, "snor_blapo_version"):
             vfn = getattr(self._dll, "snor_blapo_version")
             vfn.restype = I
             got = vfn()
-            if got != expect_ver:
+            if got not in (V4_VER, V5_VER):
                 raise RuntimeError(
                     f"[blapo-native] DLL version mismatch: got {got}, "
-                    f"expected {expect_ver}. Rebuild blapo_ffi.dll.")
+                    f"expected {V5_VER} (or {V4_VER} rollback).")
+            self.dll_version = got
+        else:
+            self.dll_version = V4_VER
         self._step = getattr(self._dll, "snor_blapo_step")
         self._step.argtypes = [U] * 10 + [I] * 4
         self._step.restype = None
+        # v5 INE entries. has_ine requires the v5 binary AND all three exports.
+        self.has_ine = (self.dll_version == V5_VER and all(
+            hasattr(self._dll, n) for n in
+            ("snor_blapo_ine_init", "snor_blapo_step_ine", "snor_blapo_step_s_ine")))
+        if self.has_ine:
+            self._ine_init = getattr(self._dll, "snor_blapo_ine_init")
+            self._ine_init.argtypes = [U] * 6 + [I] * 2
+            self._ine_init.restype = None
+            self._step_ine = getattr(self._dll, "snor_blapo_step_ine")
+            self._step_ine.argtypes = [U] * 10 + [I] * 5
+            self._step_ine.restype = None
+            self._step_s_ine = getattr(self._dll, "snor_blapo_step_s_ine")
+            self._step_s_ine.argtypes = [U] * 13 + [I] * 5
+            self._step_s_ine.restype = None
         self._set_workers = getattr(self._dll, "snor_blapo_set_workers")
         self._set_workers.argtypes = [I]
         self._set_workers.restype = None
@@ -103,6 +123,21 @@ class _CtypesBlapoExt:
              G: int, total_blocks: int, diag_on: int):
         self._step(I, X, F, H, rsum, rcount, rgroup, dopt, draw, diag,
                    count, G, total_blocks, diag_on)
+
+    def ine_init(self, I, X, H, S_group, rcount, rgroup, count, G):
+        self._ine_init(I, X, H, S_group, rcount, rgroup, count, G)
+
+    def step_ine(self, I, X, H, S_partial, rcount, rgroup, S_group,
+                 dopt, draw, diag, count, G, total_blocks, W, diag_on):
+        self._step_ine(I, X, H, S_partial, rcount, rgroup, S_group,
+                       dopt, draw, diag, count, G, total_blocks, W, diag_on)
+
+    def step_s_ine(self, I, X, H, S_partial, rcount, rgroup, S_group,
+                   dopt, draw, dopt_next, draw_next, gfirst, diag,
+                   count, G, total_blocks, W, diag_on):
+        self._step_s_ine(I, X, H, S_partial, rcount, rgroup, S_group,
+                         dopt, draw, dopt_next, draw_next, gfirst, diag,
+                         count, G, total_blocks, W, diag_on)
 
 
 _DLL = Path(os.environ.get(
@@ -214,11 +249,19 @@ class NativeBlapoPlan:
         #             hyper[G*24] | rsum[G] | rcount[G] | rgroup[G]
         # BF16 arena: v_raw[N] | diag[2N] (diag may alias v_raw when off)
         NB = self.total_blocks
+        # INE partial buffer: G * W where W = bounded grid worker count.
+        # Sized by worker count (not model size) -> layered reduction stays small.
+        workers_ini = int(os.environ.get("BLAPO_WORKERS", "512"))
+        self.ine_W = max(1, min(max(1, workers_ini), NB))
+        self.ine_enabled = os.environ.get("SNOR_INE", "1").strip().lower() not in {
+            "0", "false", "no", "off"}
+        self._ine_ready = False
         fp32_layout = [
             ("v_opt", NB), ("T", NB), ("coef", 2 * NB),
             ("d_opt", G), ("d_raw", G), ("d_opt_next", G), ("d_raw_next", G),
             ("hyper", G * _H_STRIDE),
             ("rsum", G), ("rcount", G), ("rgroup", G),
+            ("S_group", G), ("S_partial", G * self.ine_W),
         ]
         fp32_off = 0
         fp32_offsets = {}
@@ -338,6 +381,20 @@ class NativeBlapoPlan:
         self.hyper.index_copy_(0, idx, t[0::2])
         self.hyper.index_copy_(0, idx + 6, t[1::2])
 
+    def recalib(self, ext):
+        """Full re-calibration of the cached group norm S_g from live weights.
+
+        Required when weights are modified externally (checkpoint load, EMA
+        swap, weight interpolation) or when the parameter-group composition
+        changes. During the normal step path the norm is maintained exactly
+        by the update stream, so this is only needed on explicit external edits.
+        """
+        ext.ine_init(self.ptrs_t.data_ptr(), self.idxs_t.data_ptr(),
+                     self.hyper.data_ptr(), self.S_group.data_ptr(),
+                     self.rcount.data_ptr(), self.rgroup.data_ptr(),
+                     self.count, self.G)
+        self._ine_ready = True
+
     def step(self, ext):
         grads = []
         for e in self.entries:
@@ -349,6 +406,38 @@ class NativeBlapoPlan:
         gp_t = torch.tensor(grads, dtype=torch.int64, device=self.device)
         self.ptrs_t[1::_I_STRIDE].copy_(gp_t)
         self.refresh_hyper()
+
+        # ---- INE path: shared incremental norm engine (default) ----
+        use_ine = self.ine_enabled and ext.has_ine
+        if use_ine:
+            if not self._ine_ready:
+                self.recalib(ext)
+            use_small = (self.path == "small" and self.small_supported
+                         and ext.has_small)
+            if use_small:
+                ext.step_s_ine(self.ptrs_t.data_ptr(), self.idxs_t.data_ptr(),
+                               self.hyper.data_ptr(), self.S_partial.data_ptr(),
+                               self.rcount.data_ptr(), self.rgroup.data_ptr(),
+                               self.S_group.data_ptr(), self.d_opt.data_ptr(),
+                               self.d_raw.data_ptr(), self.d_opt_next.data_ptr(),
+                               self.d_raw_next.data_ptr(), self.gfirst_t.data_ptr(),
+                               self.diag.data_ptr(), self.count, self.G,
+                               self.total_blocks, self.ine_W, int(self.diag_on))
+                self.d_opt, self.d_opt_next = self.d_opt_next, self.d_opt
+                self.d_raw, self.d_raw_next = self.d_raw_next, self.d_raw
+                self.active_path = "small+ine"
+            else:
+                ext.step_ine(self.ptrs_t.data_ptr(), self.idxs_t.data_ptr(),
+                             self.hyper.data_ptr(), self.S_partial.data_ptr(),
+                             self.rcount.data_ptr(), self.rgroup.data_ptr(),
+                             self.S_group.data_ptr(), self.d_opt.data_ptr(),
+                             self.d_raw.data_ptr(), self.diag.data_ptr(),
+                             self.count, self.G, self.total_blocks,
+                             self.ine_W, int(self.diag_on))
+                self.active_path = "large+ine"
+            return
+
+        # ---- v4 rollback path (SNOR_INE=0) ----
         use_small = self.path == "small" and self.small_supported and ext.has_small
         if use_small:
             ext.step_s(self.ptrs_t.data_ptr(), self.idxs_t.data_ptr(),

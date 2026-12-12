@@ -1,0 +1,13 @@
+[ERROR] amdgpu-arch not found.
+[blapo-native] eager plan ready: blocks=65 groups=2 path=small buffers_resident=1 warmup=1 init=699.7ms
+[ine] EXACTNESS dtype=float32     path=small+ine G=2 blocks=65 max_abs=3.906e-03 max_rel=1.189e-07
+[blapo-native] eager plan ready: blocks=65 groups=2 path=small buffers_resident=1 warmup=1 init=0.8ms
+[ine] EXACTNESS dtype=bfloat16    path=small+ine G=2 blocks=65 max_abs=3.906e-03 max_rel=1.117e-07
+[blapo-native] eager plan ready: blocks=65 groups=2 path=small buffers_resident=1 warmup=1 init=1.1ms
+[ine] EXACTNESS dtype=float16     path=small+ine G=2 blocks=65 max_abs=3.906e-03 max_rel=1.117e-07
+[blapo-native] eager plan ready: blocks=65 groups=2 path=small buffers_resident=1 warmup=1 init=0.9ms
+[ine] NaN-skip rel_drift=1.189e-07 poisoned_block_skipped=True others_updated=True cache_finite=True
+[blapo-native] eager plan ready: blocks=65 groups=2 path=small buffers_resident=1 warmup=1 init=1.4ms
+[ine] grad=None rel_drift=1.189e-07
+[ine] recalib rel_drift=0.000e+00
+ALL_INE_PARITY_OK
