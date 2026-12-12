@@ -306,9 +306,11 @@ class BLAPO(Optimizer):
                      if id(p) in self._srua_ids and p.grad is not None]
             if not gated:
                 continue
-            ss = sum(float(p.detach().float().square().sum()) for p in gated)
-            cnt = sum(p.numel() for p in gated)
-            r_group = (ss / max(cnt, 1)) ** 0.5
+            # 单次张量归约：原本每个 gate 一次 .item() 同步（252 gate = 252 次/步）。
+            # 现在整组拼一个向量，一次 sum().item()，同步次数 = 每组 1 次。
+            flat = torch.cat([p.detach().float().reshape(-1) for p in gated])
+            cnt = flat.numel()
+            r_group = (float(flat.square().sum()) / max(cnt, 1)) ** 0.5
             for p in gated:
                 delta = srua_scalar_delta(p, group, self.state[p],
                                           r_group, self.applied_steps)

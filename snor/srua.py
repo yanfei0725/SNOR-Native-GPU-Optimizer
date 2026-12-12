@@ -185,8 +185,9 @@ def srua_scalar_delta(p: torch.nn.Parameter, group: dict, opt_state: dict,
                     torch.maximum(T_target, T_prev * (1.0 - delta_rate))).clamp(
                         min=t_min, max=threshold_max)
 
-    gc = gf.clamp(min=-T[0].item() if T.numel() == 1 else -T,
-                  max=T[0].item() if T.numel() == 1 else T)
+    # 避免 .item()：T 与 gf 同为 shape (1,)，张量广播 clamp，零 GPU→CPU 同步。
+    # 每个 gate 每步原本会触发一次同步，真实模型 252 个 gate = 252 次/步。
+    gc = gf.clamp(min=-T, max=T)
     v_opt_n = v_opt * beta_o + q_clip * (1.0 - beta_o)
     v_raw_n = v_raw * beta_r + q_raw * (1.0 - beta_r)
     d_opt_n = d_opt * beta_o + (1.0 - beta_o)

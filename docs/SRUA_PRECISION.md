@@ -7,7 +7,8 @@
 
 - **不使用全量 FP32 master**。普通大矩阵（主干权重）继续走原 BLAPO native kernel，零改动。
 - 只为极少数敏感小标量（名字以 `s_gain/r_gain/h_gain/mob_gain/disc_gain/event_gain/mr_gain`
-  结尾且 `numel<=4`）保存一个 FP32 残差。
+  结尾且 `numel<=4`）保存一个 FP32 残差。真实 nextgen 模型实测注册 **252 个 gate**
+  （36 blocks × 7），residual 共 1008 B；测试用的 7-gate 小模型是缩小对照。
 - SNOR 原有公式（双 EMA、bias correction、阈值、trust radius、预条件、alert、INE）**完全不变**；
   只改最终写回精度。weight_decay / trust 权重范数仍用实际 BF16 权重，不悄悄改成 w_eff。
 
@@ -48,6 +49,10 @@ BF16 直写 `(w.float()-Δ).to(bf16)` 每步都舍回原值 → 永久冻结。S
   两处参数循环跳过 `_srua_ids`，避免重复更新；`state_dict()/load_state_dict()` 带 `_srua`。
 - `snor/blapo_native.py`：native plan 构建时排除 `_srua_ids`，kernel 完全不碰 gate。
 - `nextgen/train.py`：`make_optimizer` 给 BLAPO 传 `param_names`（来自 `model.named_parameters()`）。
+
+**热路径同步纪律**：252 个 gate 若每个每步触发一次 `.item()` 就是 252 次 GPU→CPU 同步。
+已消除：`srua_scalar_delta` 的阈值 clamp 改为张量广播（`gf.clamp(min=-T, max=T)`），
+`_srua_step` 的 `r_group` 改为整组拼一张量后一次归约（同步次数 = 每组 1 次）。
 
 开关（默认开、可回滚）：
 ```
