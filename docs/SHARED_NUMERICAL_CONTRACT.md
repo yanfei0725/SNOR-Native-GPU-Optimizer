@@ -145,3 +145,49 @@ native plan 在构建时排除注册 gate，kernel 不碰；`_srua_step()` 在 n
 注意阈值冷启动：`T` 从 `t_min=1e-8` 经 `delta_rate=0.05` 爬到稳态约需 300 步，
 前 100 步 gate 不动是阈值爬升而非舍入，测试必须预热（见 `docs/SRUA_PRECISION.md` T7）。
 口径：不宣称性能加速（微基准噪声 47–61% >> 臂间差）；真实开销须端到端测。
+
+## 10. R1 事务性状态完整性（2026-12-13）
+
+**规则（唯一）**：每步先算一次全局 finite 判定 `F_t`，再决定 Commit 或 Abort。
+Commit <=> 所有参与张量（梯度、权重、SRUA residual）均有限。Abort 时**所有**可变状态
+逐位不变：权重、`v_opt/v_raw/d_opt/d_raw/T/coef`、INE `S_group/rgroup/S_partial`、
+SRUA 权重+残差、双缓冲 `d_opt_next/d_raw_next`、计数器。禁止半提交。
+
+改动：
+- `BLAPO.step()` 在任何写回之前调用 `_transaction_gate()` 得到唯一判定；
+  SRUA `_srua_step()` 从 step 顶部移到判定之后，`apply_delta(commit=...)` 增加守护，
+  非有限 delta 或 `commit=False` 时权重与残差都不动。
+- 计数器统一到 `Ledger`(`applied_steps/n_skipped/aborted_steps`)，随 checkpoint 保存
+  (`_txn_ledger`)，Abort 不推进 `applied_steps`。
+- 双缓冲交换变成显式事务操作：native 关闭全局门时由 kernel 侧拷贝 d->d_next
+  保证交换是 no-op；`NativeBlapoPlan.step(commit=False)` 提供 host 侧 no-op 交换。
+- CUDA `blapo_cuda_ine_final` 增加 `skip` 参数：global gate 命中时直接返回，
+  否则会把陈旧/零 partial 归约进 `S_group/rgroup`，破坏 INE 的原子性（HIP 早有此守卫）。
+- 新增 `snor/transaction.py`：A 原生/B 分块/C 融合三种 finite scan 实现，输出同一判定。
+
+开关：`SNOR_GLOBAL_FINITE=1` 启用全局事务门（host 侧对全部张量扫描一次）；
+默认 `0` 时保留 per-block sentinel 语义，扫描路径被短路（无额外开销）。
+`SNOR_TXN_SCAN={A,B,C}` 选择扫描方案；`SNOR_TXN_SCAN_AUDIT=1` 可在门关闭时仍做只读审计。
+
+验证：`snor/tests/test_r1_r2_cpu.py` —— 仅 CPU，无 GPU/DLL。NaN 注入后
+权重/状态/计数器逐位一致；A/B/C 判定一致；SRUA 无半提交。
+
+**未验证**：GPU 上 A/B/C 的真实延迟、CUDA kernel 改动编译（本机无 nvcc/NV GPU）。
+不宣称任何性能收益。
+
+## 11. R2 跨后端逻辑地址审计（2026-12-13）
+
+新增 `snor/address.py` 作为 HIP/CUDA 共用逻辑地址模型，单一真源 `logical_blocks()`。
+HIP 前缀视图 `block_off` 与 CUDA `boff` 必须解析到**同一个块内偏移**；
+`assert_backends_agree()` 强制两端一致。覆盖：双/多 Block、尾部 Block
+（tail length + guard padding）、block offset、descriptor stride（HIP X stride 6 /
+CUDA ptrs-per-block 9）、保护区（guard 元素不得读写）、int32 溢出防护。
+
+修复的真实 bug 类别（记录以防回归）：
+- CUDA v1 用全局块号 `b*k` 当元素偏移 -> 第二个参数起全部越界；
+  现用块内偏移 `boff[b]=j*k`（`blapo_cuda.cu` v2 已修，本模型将其固化为契约）。
+- `audit()` 原用逐元素 set 做覆盖校验，对 2.2 亿参数张量是 O(n) 内存；
+  改成区间合并 O(块数)。测试 `test_r2_audit_is_o_blocks`。
+
+验证：CPU `test_r1_r2_cpu.py` 的 R2 部分；`snor/tests/bench_finite_scan_cpu.py`
+给出 A/B/C 的 CPU 逻辑成本（非 GPU 延迟）。不宣称 GPU 性能。

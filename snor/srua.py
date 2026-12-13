@@ -31,6 +31,9 @@ import torch
 DEFAULT_SUFFIXES = (
     "s_gain", "r_gain", "h_gain", "mob_gain", "disc_gain",
     "event_gain", "mr_gain",
+    # R1 恒等残差系数（2026-12-13）：同样是亚 ULP 敏感标量，
+    # 必须与 gate 走同一条 FP32 残差累积写回，否则 alpha 会被 BF16 吞掉。
+    "alpha_a",
 )
 PRECISION_VERSION = 1
 
@@ -76,22 +79,36 @@ class SRUAManager:
                 self.names[id(p)] = name
         return len(self.params)
 
-    def apply_delta(self, p: torch.nn.Parameter, delta: torch.Tensor):
-        """SRUA 写回（用户规格核心公式）。
+    def apply_delta(self, p: torch.nn.Parameter, delta: torch.Tensor,
+                    commit: bool = True):
+        """SRUA 写回（用户规格核心公式）+ R1 事务提交守护。
 
         delta = 本步 SNOR 更新量（w' = w - delta，FP32 语义）。
             z = FP32(w) + r - delta
             w_new = BF16(z)
             r_new = z - FP32(w_new)      # 持久残差，绝不每步清零
+
+        R1: commit=False（全局 finite gate 判 Abort）或 delta 非有限时，
+        权重与残差都保持逐位不变。杜绝"半提交"——残差更新了但权重没更新
+        （或反之）会污染后续每一步的 w_eff=FP32(w)+r。
         """
+        if not commit:
+            return
         r = self.residuals.get(id(p))
         if r is None:
             with torch.no_grad():
-                p.copy_(p.detach().float() - delta.float())
+                nw = p.detach().float() - delta.float()
+                if bool(torch.isfinite(nw).all()):
+                    p.copy_(nw)
             return
         with torch.no_grad():
             w32 = p.detach().float()
             z = w32 + r - delta.float()
+            # Abort this gate if the update itself is non-finite. Other SRUA
+            # params still commit (per-gate sentinel), matching the native
+            # per-block semantics when the global gate is off.
+            if not bool(torch.isfinite(z).all()):
+                return
             new_w = z.to(p.dtype)
             p.copy_(new_w)
             r.copy_(z - new_w.float())

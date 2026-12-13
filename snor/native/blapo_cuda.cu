@@ -109,6 +109,16 @@ __device__ __forceinline__ void st<__half>(__half* p, float v) {
     *p = __float2half(v);
 }
 
+// BLAPO-CX QAP preconditioner: D* = D + lambda*(q_c - D).
+// lambda = min(lambda_max, r_t * q_c/(q_c + D + eps)).
+// lambda_max==0 or r_t==0 -> identity (strict BLAPO equivalence).
+__device__ __forceinline__ float cx_denom(float denom, float q_clip, float eps,
+                                           float lambda_max, float ramp) {
+    if (lambda_max <= 0.f || ramp <= 0.f) return denom;
+    float ratio = q_clip / fmaxf(q_clip + denom + eps, eps);
+    return fmaf(fminf(lambda_max, ramp * ratio), q_clip - denom, denom);
+}
+
 __device__ __forceinline__ int group_of(int b, const int* gfirst, int ngroups) {
     int gg = 0;
     for (int gi = 0; gi < ngroups; ++gi)
@@ -158,6 +168,7 @@ __global__ void blapo_cuda_fused(const int64_t* __restrict__ ptrs,
                                  float c_g, float c_r, float delta_rate,
                                  float threshold_max, float tau_s, float tau_h,
                                  const float* __restrict__ agg, int use_trust,
+                                 float cx_lambda_max, float cx_ramp,
                                  int skip_all) {
     if (skip_all) return;  // global gate: 完全不读不写
 
@@ -239,7 +250,10 @@ __global__ void blapo_cuda_fused(const int64_t* __restrict__ ptrs,
     const float do_n = bo * do_ + (1.f - bo);
     const float dr_n = br * dr + (1.f - br);
 
-    const float den = vo_n / fmaxf(do_n, d_safe) + eps;
+    float den = vo_n / fmaxf(do_n, d_safe) + eps;
+    // BLAPO-CX QAP: no-op when CX is disabled (default). The host passes
+    // cx_lambda_max/cx_ramp via the extra launcher args; see cx_denom().
+    den = cx_denom(den, q_clip, eps, cx_lambda_max, cx_ramp);
     const float inv = rsqrtf(den);
     const float mu = q_clip / (den + eps_c);
     const float rw = sqrtf(rw2 + eps_w);
@@ -283,8 +297,15 @@ __global__ void blapo_cuda_fused(const int64_t* __restrict__ ptrs,
 }
 
 // ---- INE finalize: partial -> squared sum / rms ----
+// R1: `skip` is the global finite-gate decision. When the whole step is
+// aborted, the fused kernel above did NOT write S_partial, so running this
+// reduce would fold stale/zero partials into S_group/rgroup and break
+// all-or-nothing. HIP has the equivalent guard inside blapo_ine_reduce
+// (`if (g_blapo_gfinite == 0) return;`); CUDA was missing it.
 __global__ void blapo_cuda_ine_final(float* S_partial, float* S_group, float* rgroup,
-                                     int workers, float eps_w, const int* rcount) {
+                                     int workers, float eps_w, const int* rcount,
+                                     int skip) {
+    if (skip) return;  // R1: aborted step -> S_group/rgroup byte-identical
     extern __shared__ float sh[];
     const int g = blockIdx.x;
     const int lane = threadIdx.x & 31;
@@ -357,7 +378,8 @@ static void launch_step(const int64_t* ptrs, const int* boff, const int* blen,
                         float eps, float eps_w, float eps_c, float d_safe, float rho,
                         float cap_max, float kappa, float t_min, float c_g, float c_r,
                         float delta_rate, float threshold_max, float tau_s, float tau_h,
-                        const float* agg, int use_trust, int threads, int global_finite,
+                        const float* agg, int use_trust, float cx_lambda_max,
+                        float cx_ramp, int threads, int global_finite,
                         int* bad, int stream) {
     cudaStream_t st = (cudaStream_t)(uintptr_t)stream;
     int skip = 0;
@@ -376,10 +398,11 @@ static void launch_step(const int64_t* ptrs, const int* boff, const int* blen,
             ptrs, boff, blen, gfirst, ngroups, v_opt, v_raw, d_opt, d_raw, Tbuf,
             cbuf, invbuf, S_partial, rgroup, workers, normalise_by_k, lr, beta_o,
             beta_r, eps, eps_w, eps_c, d_safe, rho, cap_max, kappa, t_min, c_g,
-            c_r, delta_rate, threshold_max, tau_s, tau_h, agg, use_trust, 0);
+            c_r, delta_rate, threshold_max, tau_s, tau_h, agg, use_trust,
+            cx_lambda_max, cx_ramp, 0);
     }
     blapo_cuda_ine_final<<<ngroups, threads, nsmem(threads), st>>>(
-        S_partial, S_group, rgroup, workers, eps_w, rcount);
+        S_partial, S_group, rgroup, workers, eps_w, rcount, skip);
 }
 
 void blapo_cuda_step_f32(const int64_t* ptrs, const int* boff, const int* blen,
@@ -391,13 +414,14 @@ void blapo_cuda_step_f32(const int64_t* ptrs, const int* boff, const int* blen,
                          float eps_c, float d_safe, float rho, float cap_max, float kappa,
                          float t_min, float c_g, float c_r, float delta_rate,
                          float threshold_max, float tau_s, float tau_h, const float* agg,
-                         int use_trust, int threads, int global_finite, int* bad, int stream) {
+                         int use_trust, float cx_lambda_max, float cx_ramp,
+                         int threads, int global_finite, int* bad, int stream) {
     launch_step<float>(ptrs, boff, blen, gfirst, ngroups, v_opt, v_raw, d_opt, d_raw,
                        Tbuf, cbuf, invbuf, S_partial, S_group, rgroup, rcount, nblocks,
                        workers, normalise_by_k, lr, beta_o, beta_r, eps, eps_w, eps_c,
                        d_safe, rho, cap_max, kappa, t_min, c_g, c_r, delta_rate,
-                       threshold_max, tau_s, tau_h, agg, use_trust, threads, global_finite,
-                       bad, stream);
+                       threshold_max, tau_s, tau_h, agg, use_trust, cx_lambda_max,
+                       cx_ramp, threads, global_finite, bad, stream);
 }
 
 void blapo_cuda_step_bf16(const int64_t* ptrs, const int* boff, const int* blen,
@@ -409,13 +433,15 @@ void blapo_cuda_step_bf16(const int64_t* ptrs, const int* boff, const int* blen,
                           float eps_c, float d_safe, float rho, float cap_max, float kappa,
                           float t_min, float c_g, float c_r, float delta_rate,
                           float threshold_max, float tau_s, float tau_h, const float* agg,
-                          int use_trust, int threads, int global_finite, int* bad, int stream) {
+                          int use_trust, float cx_lambda_max, float cx_ramp,
+                         int threads, int global_finite, int* bad, int stream) {
     launch_step<__nv_bfloat16>(ptrs, boff, blen, gfirst, ngroups, v_opt, v_raw, d_opt,
                                d_raw, Tbuf, cbuf, invbuf, S_partial, S_group, rgroup,
                                rcount, nblocks, workers, normalise_by_k, lr, beta_o,
                                beta_r, eps, eps_w, eps_c, d_safe, rho, cap_max, kappa,
                                t_min, c_g, c_r, delta_rate, threshold_max, tau_s, tau_h,
-                               agg, use_trust, threads, global_finite, bad, stream);
+                               agg, use_trust, cx_lambda_max, cx_ramp,
+                               threads, global_finite, bad, stream);
 }
 
 void blapo_cuda_step_f16(const int64_t* ptrs, const int* boff, const int* blen,
@@ -427,13 +453,14 @@ void blapo_cuda_step_f16(const int64_t* ptrs, const int* boff, const int* blen,
                          float eps_c, float d_safe, float rho, float cap_max, float kappa,
                          float t_min, float c_g, float c_r, float delta_rate,
                          float threshold_max, float tau_s, float tau_h, const float* agg,
-                         int use_trust, int threads, int global_finite, int* bad, int stream) {
+                         int use_trust, float cx_lambda_max, float cx_ramp,
+                         int threads, int global_finite, int* bad, int stream) {
     launch_step<__half>(ptrs, boff, blen, gfirst, ngroups, v_opt, v_raw, d_opt, d_raw,
                         Tbuf, cbuf, invbuf, S_partial, S_group, rgroup, rcount, nblocks,
                         workers, normalise_by_k, lr, beta_o, beta_r, eps, eps_w, eps_c,
                         d_safe, rho, cap_max, kappa, t_min, c_g, c_r, delta_rate,
-                        threshold_max, tau_s, tau_h, agg, use_trust, threads, global_finite,
-                        bad, stream);
+                        threshold_max, tau_s, tau_h, agg, use_trust, cx_lambda_max,
+                        cx_ramp, threads, global_finite, bad, stream);
 }
 
 template <typename T>

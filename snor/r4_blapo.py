@@ -20,6 +20,35 @@ from typing import Dict, Iterable, List, Optional, Sequence
 import torch
 from torch.optim import Optimizer
 
+from .transaction import (
+    Ledger, FiniteSignals, scan, scan_mode_from_env, participating_tensors,
+)
+from .address import (
+    block_count as _shared_block_count, logical_blocks as _shared_logical_blocks,
+    audit as _shared_address_audit, assert_backends_agree as _shared_backend_agree,
+)
+
+
+def cx_lambda(q_clip, denom, eps, ramp: float, lambda_max: float):
+    """BLAPO-CX QAP 连续切换系数 lambda_b.
+
+        lambda = min(lambda_max, r_t * q_c / (q_c + D + eps))
+
+    ramp==0 或 lambda_max==0 时严格返回 0，保证初始更新逐位等价旧 BLAPO。
+    """
+    if lambda_max <= 0.0 or ramp <= 0.0:
+        return torch.zeros_like(denom)
+    ratio = q_clip / (q_clip + denom + eps)
+    return (ramp * ratio).clamp(max=lambda_max)
+
+
+def cx_preconditioner(q_clip, denom, eps, ramp: float, lambda_max: float):
+    """D* = (1-lambda)*D + lambda*q_c, fmaf 形式 D + lambda*(q_c - D)."""
+    lam = cx_lambda(q_clip, denom, eps, ramp, lambda_max)
+    if isinstance(lam, torch.Tensor) and bool((lam == 0).all()):
+        return denom
+    return denom + lam * (q_clip - denom)
+
 
 def _env_flag(name: str, default: bool = False) -> bool:
     import os
@@ -123,6 +152,10 @@ class BLAPO(Optimizer):
         smooth_bound: bool = False,
         host_progress: bool = True,
         param_names: Optional[Dict[int, str]] = None,
+        # ---- BLAPO-CX (Continuation eXtension) ----
+        cx_enabled: bool = True,
+        cx_lambda_max: float = 0.0,
+        cx_ramp: int = 512,
     ):
         self._param_names = dict(param_names or {})
         if lr < 0 or not 0.0 < beta < 1.0:
@@ -166,8 +199,22 @@ class BLAPO(Optimizer):
             if self._srua_ids:
                 print(f"[srua] enabled: {len(self._srua_ids)} params, "
                       f"{self._srua.summary()['residual_bytes']} B residual", flush=True)
-        self.applied_steps = 0
-        self.n_skipped = 0
+        # ---- R1: single counter block under the transaction gate ----
+        # applied_steps/n_skipped are exposed as properties backed by the ledger
+        # so every existing reader (native_state_dict, SRUA, tests) keeps working.
+        self._ledger = Ledger()
+        self.aborted_steps = 0  # legacy mirror; ledger is authoritative
+        self.last_gate: Optional[FiniteSignals] = None
+        self._txn_global = _env_flag("SNOR_GLOBAL_FINITE", False)
+        self._txn_scan = scan_mode_from_env()
+        # ---- BLAPO-CX: per-group migration age, 0 => strict BLAPO equivalence ----
+        self.cx_enabled = bool(cx_enabled) and _env_flag("SNOR_CX", True)
+        self.cx_lambda_max = float(cx_lambda_max)
+        if not (0.0 <= self.cx_lambda_max <= 0.25):
+            raise ValueError("cx_lambda_max must be in [0, 0.25]")
+        self.cx_ramp = max(1, int(cx_ramp))
+        self.cx_age = [0 for _ in self.param_groups]  # int per group; persisted
+        self.cx_version = 1
         self.wd_clamps = 0
         self.last_update_ratio: Dict[int, object] = {}
         self.adaptive_beta = _env_flag("SNOR_R4_ADAPTIVE_BETA", adaptive_beta)
@@ -182,6 +229,133 @@ class BLAPO(Optimizer):
         # d, hyper table and launch grid are all fixed here. Params' data_ptr
         # is stable; only grad pointers are refreshed per step.
         self._eager_init_native()
+
+    # ---- R1: counters are part of the committed state --------------------
+    @property
+    def applied_steps(self) -> int:
+        return self._ledger.applied_steps
+
+    @applied_steps.setter
+    def applied_steps(self, v: int) -> None:
+        self._ledger.applied_steps = int(v)
+
+    @property
+    def n_skipped(self) -> int:
+        return self._ledger.n_skipped
+
+    @n_skipped.setter
+    def n_skipped(self, v: int) -> None:
+        self._ledger.n_skipped = int(v)
+
+    def _cx_signature(self) -> dict:
+        """BLAPO-CX 块签名：热启动前必须完全匹配，禁止静默错位恢复。"""
+        params = []
+        for gid, group in enumerate(self.param_groups):
+            for p in group["params"]:
+                params.append((
+                    gid, tuple(int(x) for x in p.shape), str(p.dtype),
+                    bool(p.requires_grad),
+                ))
+        # SRUA identity by stable name (id(p) is not stable across processes).
+        srua_names = sorted(
+            self._param_names.get(pid, str(pid)) for pid in self._srua_ids)
+        return dict(
+            params=params,
+            groups=[g.get("group_name", i) for i, g in enumerate(self.param_groups)],
+            srua=srua_names,
+            # INE layout: block count from the plan when present; on the Python
+            # reference path derive it from the shared address model.
+            ine_layout=(int(self._native_plan.total_blocks)
+                        if self._native_plan is not None
+                        else self.address_audit()["blocks"]),
+            double_buffer=bool(self._native_plan is not None),
+        )
+
+    def _bump_cx_age(self):
+        """Only a committed step advances the migration counter (R1-compatible)."""
+        if not self.cx_enabled:
+            return
+        self.cx_age = [a + 1 for a in self.cx_age]
+
+    def cx_ramp_of(self, gid: int) -> float:
+        return min(1.0, self.cx_age[gid] / self.cx_ramp)
+
+    def _load_cx_state(self, cx_sd: dict):
+        """BLAPO-CX 热启动：严格校验签名后继承 cx_age/配置。
+
+        旧 BLAPO checkpoint 没有 `_cx` 键 -> cx_age 保持 0，第一步严格等价。
+        任何签名/版本不匹配都显式报错，禁止静默错位恢复。
+        """
+        ver = int(cx_sd.get("version", 0))
+        if ver != self.cx_version:
+            raise RuntimeError(
+                f"[blapo-cx] 公式版本不匹配: ckpt={ver} current={self.cx_version}")
+        sig = cx_sd.get("signature")
+        cur = self._cx_signature()
+        if sig is not None:
+            for key in ("params", "groups", "srua", "ine_layout", "double_buffer"):
+                if sig.get(key) != cur.get(key):
+                    raise RuntimeError(
+                        f"[blapo-cx] 块签名不一致 ({key}): "
+                        f"ckpt={str(sig.get(key))[:200]} current={str(cur[key])[:200]}")
+        cfg_lmax = float(cx_sd.get("lambda_max", self.cx_lambda_max))
+        cfg_ramp = int(cx_sd.get("ramp", self.cx_ramp))
+        if cfg_lmax != float(self.cx_lambda_max) or cfg_ramp != int(self.cx_ramp):
+            raise RuntimeError(
+                f"[blapo-cx] 公式配置不一致: ckpt lambda_max={cfg_lmax} "
+                f"ramp={cfg_ramp}; current lambda_max={self.cx_lambda_max} "
+                f"ramp={self.cx_ramp}")
+        age = [int(x) for x in cx_sd.get("age", [0] * len(self.param_groups))]
+        if len(age) != len(self.param_groups):
+            raise RuntimeError(
+                f"[blapo-cx] cx_age 长度不匹配: ckpt={len(age)} "
+                f"groups={len(self.param_groups)}")
+        self.cx_age = age
+        self.cx_enabled = bool(cx_sd.get("enabled", self.cx_enabled))
+
+    def _transaction_gate(self, srua_residuals=None) -> FiniteSignals:
+        """Compute the ONE finite decision for this step (R1).
+
+        All participating tensors are scanned before any state is touched:
+        gradients, weights and SRUA residuals. Commit <=> all finite. When the
+        global gate is off we still return a signal, but callers use per-param
+        `valid` for the Python reference / per-block sentinel in the kernel.
+        """
+        if not self._txn_global and not _env_flag("SNOR_TXN_SCAN_AUDIT", False):
+            # Gate disabled: do not pay for an extra full tensor pass. The
+            # per-param `valid` / per-block sentinel continues to apply.
+            sig = FiniteSignals(all_finite=True, bad_count=0, mode=self._txn_scan)
+        else:
+            tensors = participating_tensors(
+                self.param_groups, srua_residuals=srua_residuals, include_weights=True)
+            sig = scan(tensors, self._txn_scan)
+        self.last_gate = sig
+        return sig
+
+    def address_audit(self) -> dict:
+        """R2: audit the resolved block layout shared by HIP and CUDA (CPU only)."""
+        entries = []
+        for gid, g in enumerate(self.param_groups):
+            for p in g["params"]:
+                if not p.requires_grad or id(p) in getattr(self, "_srua_ids", set()):
+                    continue
+                k = self._block_count(p, int(g["block_min"]), float(g["block_ratio"]))
+                if p.dtype == torch.float32:
+                    dcode = 0
+                elif p.dtype == torch.bfloat16:
+                    dcode = 1
+                elif p.dtype == torch.float16:
+                    dcode = 2
+                else:
+                    dcode = 0
+                entries.append(dict(n=p.numel(), ndim=p.dim(),
+                                    last2=(int(p.shape[-2]), int(p.shape[-1]))
+                                          if p.dim() >= 2 else None,
+                                    k=k, gid=gid, dtype=dcode))
+        blocks = _shared_logical_blocks(entries)
+        rep = _shared_address_audit(blocks)
+        rep.update(_shared_backend_agree(blocks))
+        return rep
 
     def _native_eligible(self) -> bool:
         """Native path eligibility: DLL present + no exotic candidate flags."""
@@ -257,6 +431,12 @@ class BLAPO(Optimizer):
             else "decoupled_a_t",
             reduction="chunked_tree_reduce",
             finite_gate="device_resident_F_t",
+            txn_global=bool(self._txn_global),
+            txn_scan=self._txn_scan,
+            txn_ledger=self._ledger.as_dict(),
+            cx=dict(enabled=bool(self.cx_enabled),
+                    lambda_max=self.cx_lambda_max, ramp=self.cx_ramp,
+                    age=list(self.cx_age), version=self.cx_version),
             groups=[g.get("group_name", "generic") for g in self.param_groups],
             adaptive_beta=self.adaptive_beta, hybrid_rank1=self.hybrid_rank1,
             beta_schedule=self.beta_schedule, relative_eps=self.relative_eps,
@@ -294,12 +474,17 @@ class BLAPO(Optimizer):
         return sums / counts.clamp_min(1).to(sums.dtype)
 
     @torch.no_grad()
-    def _srua_step(self):
-        """对 SRUA 注册参数：算 BLAPO delta（FP32）-> SRUA 残差写回。"""
+    def _srua_step(self, commit: bool = True):
+        """对 SRUA 注册参数：算 BLAPO delta（FP32）-> SRUA 残差写回。
+
+        R1: commit=False 时只计算、不写回（权重与残差保持不变）。
+        """
         try:
             from .srua import srua_scalar_delta
         except ImportError:
             from srua import srua_scalar_delta
+        if not commit:
+            return
         # 按 group 计算 r_group（仅用该组的 SRUA 参数，精度语义变更已记录）
         for gid, group in enumerate(self.param_groups):
             gated = [p for p in group["params"]
@@ -324,12 +509,13 @@ class BLAPO(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
-        # ---- SRUA: 对注册的小标量参数做精度保持写回 ----
-        # 两条路径共用：这些 gate 已从 native plan 排除（kernel 不碰），
-        # 也在 Python 参考主循环里被跳过。必须在此统一调用一次，否则
-        # SNOR_R4_NATIVE=0 时 gate 两条路径都不更新（T7 冻结的根因）。
-        if self._srua_ids:
-            self._srua_step()
+        # ---- R1: compute the single transaction decision BEFORE any mutation ----
+        # Previously SRUA wrote weights + residuals + its own v/d/T at the top of
+        # step(), unconditionally. That broke all-or-nothing: a NaN in a normal
+        # gradient still let every SRUA gate commit. Now the finite decision is
+        # taken first and shared by SRUA, native and reference paths.
+        srua_res = list(self._srua.residuals.values()) if self._srua_ids else None
+        gate = self._transaction_gate(srua_res)
 
         # ---- native HIP path: Python is glue only ----
         # Plan is pre-built at __init__ (cold-start elimination); no allocation,
@@ -341,14 +527,35 @@ class BLAPO(Optimizer):
                 from .blapo_native import _get_ext
             except ImportError:
                 from blapo_native import _get_ext
-            self._native_plan.step(_get_ext())
-            self.applied_steps += 1
+            # Abort means mutate NOTHING: SRUA, native kernels, double-buffer
+            # swap and counters all stay byte-identical to the pre-step state.
+            if self._txn_global and not gate.all_finite:
+                self._ledger.abort(gate.bad_count)
+                self.aborted_steps = self._ledger.aborted_steps
+                return loss
+            if self._srua_ids:
+                self._srua_step()
+            self._native_plan.step(_get_ext(), commit=gate.all_finite)
+            # The device-side global gate may independently skip the step; the
+            # host decision above covers the Python-visible counters for the
+            # common path. applied_steps advances only on a committed step.
+            self._ledger.commit()
+            self._bump_cx_age()
+            self.aborted_steps = self._ledger.aborted_steps
             return loss
+
+        # Python reference: global abort takes precedence over per-block sentinels.
+        if self._txn_global and not gate.all_finite:
+            self._ledger.abort(gate.bad_count)
+            self.aborted_steps = self._ledger.aborted_steps
+            return loss
+        if self._srua_ids:
+            self._srua_step()
 
         step_valid = None
         invalid_count = None
 
-        for group in self.param_groups:
+        for gid, group in enumerate(self.param_groups):
             lr = float(group["lr"])
             beta_o0 = float(group["beta_o"])
             beta_r0 = float(group["beta_r"])
@@ -491,6 +698,14 @@ class BLAPO(Optimizer):
                     lam = (q_clip / (q_clip + denom + eps)).clamp(max=0.25)
                     denom = (1.0 - lam) * denom + lam * q_clip
 
+                # ---- BLAPO-CX: QAP 连续预条件器 ----
+                # r_t = min(1, cx_age/N_ramp); lambda = min(lambda_max, r_t*ratio).
+                # cx_age=0 或 lambda_max=0 时 denom 逐位不变 -> 严格等价旧 BLAPO。
+                if self.cx_enabled and self.cx_lambda_max > 0.0 and self.cx_age[gid] > 0:
+                    ramp = min(1.0, self.cx_age[gid] / self.cx_ramp)
+                    denom = cx_preconditioner(
+                        q_clip, denom, eps, ramp, self.cx_lambda_max)
+
                 m_u = q_clip / (denom + eps_c)
                 rw = torch.sqrt(rw2 + eps_w)
                 delta_cap = rho * torch.maximum(rw, kappa * r_group.to(rw.device))
@@ -528,8 +743,10 @@ class BLAPO(Optimizer):
 
         if bool(group.get("host_progress", True)) and step_valid is not None:
             if bool(step_valid):
-                self.applied_steps += 1
-            self.n_skipped += int(invalid_count.to("cpu").item())
+                self._ledger.commit()
+                self._bump_cx_age()
+            self._ledger.n_skipped += int(invalid_count.to("cpu").item())
+        self.aborted_steps = self._ledger.aborted_steps
         return loss
 
     def state_dict(self):
@@ -542,15 +759,39 @@ class BLAPO(Optimizer):
         sd["_native"] = (self._native_plan.native_state_dict()
                          if self._native_plan is not None else {})
         sd["_srua"] = self._srua.state_dict()
+        # R1: counters are committed state; keep them across resume.
+        sd["_txn_ledger"] = self._ledger.as_dict()
+        # BLAPO-CX: migration age + formula config + block signature.
+        sd["_cx"] = dict(
+            version=self.cx_version,
+            enabled=bool(self.cx_enabled),
+            lambda_max=float(self.cx_lambda_max),
+            ramp=int(self.cx_ramp),
+            age=list(self.cx_age),
+            signature=self._cx_signature(),
+        )
         return sd
 
     def load_state_dict(self, state_dict):
         sd = dict(state_dict)
         nat = sd.pop("_native", None)
         srua_sd = sd.pop("_srua", None)
+        ledger_sd = sd.pop("_txn_ledger", None)
+        cx_sd = sd.pop("_cx", None)
         super().load_state_dict(sd)
+        if cx_sd:
+            self._load_cx_state(cx_sd)
+        if ledger_sd:
+            self._ledger = Ledger(**{k: int(ledger_sd[k]) for k in
+                                     ("applied_steps", "n_skipped", "aborted_steps")
+                                     if k in ledger_sd})
+            self.aborted_steps = self._ledger.aborted_steps
         if nat and self._native_plan is not None:
             self._native_plan.load_native_state(nat)
+            # load_native_state restores applied_steps from the native blob;
+            # re-apply the ledger value so the R1 counter block is authoritative.
+            if ledger_sd:
+                self.applied_steps = self._ledger.applied_steps
         # 旧 ckpt 没有 _srua：SRUA 从 r=0 迁移（不能找回历史被吞掉的更新）
         if srua_sd:
             self._srua.load_state_dict(srua_sd)

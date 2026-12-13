@@ -408,6 +408,20 @@ class NativeBlapoPlan:
         self._zero_grad_buf = torch.zeros(max_n, dtype=torch.float32, device=device)
         self._init_hyper()
 
+    def _noop_double_buffer_swap(self):
+        """R1 Abort: make the pending d-buffer swap a semantic no-op.
+
+        Without this, an aborted step would swap a stale `d_opt_next` into the
+        live `d_opt`, corrupting the bias-correction recurrence even though no
+        kernel wrote new state.
+        """
+        with torch.no_grad():
+            self.d_opt_next.copy_(self.d_opt)
+            self.d_raw_next.copy_(self.d_raw)
+        self.d_opt, self.d_opt_next = self.d_opt_next, self.d_opt
+        self.d_raw, self.d_raw_next = self.d_raw_next, self.d_raw
+        self.active_path = "aborted(no-op)"
+
     @staticmethod
     def _block_count(p, block_min: int, ratio: float) -> int:
         n = p.numel()
@@ -437,6 +451,10 @@ class NativeBlapoPlan:
                 # 一般式仍含除法，没有收益，kernel 自动回落到原路径。
                 # eps 不随 lr 变化，所以只在 _init_hyper 写一次，不进 refresh_hyper。
                 1.0 if float(g["eps_c"]) == float(g["eps"]) else 0.0,
+                # slot 21/22: BLAPO-CX QAP (lambda_max, ramp r_t).
+                # 默认 0 => kernel 侧恒等，严格等价旧 BLAPO。
+                float(self.opt.cx_lambda_max) if getattr(self.opt, "cx_enabled", False) else 0.0,
+                0.0,  # ramp 每步由 refresh_hyper 按 cx_age 更新
             ]
             for j, v in enumerate(vals):
                 h[gid * _H_STRIDE + j] = v
@@ -445,17 +463,31 @@ class NativeBlapoPlan:
     def refresh_hyper(self):
         lr_vals = []
         wd0_vals = []
-        for g in self.opt.param_groups:
+        cx_ramps = []
+        opt = self.opt
+        ages = getattr(opt, "cx_age", [0] * self.G)
+        cx_on = bool(getattr(opt, "cx_enabled", False))
+        cx_ramp_n = max(1, int(getattr(opt, "cx_ramp", 512)))
+        lmax = float(getattr(opt, "cx_lambda_max", 0.0)) if cx_on else 0.0
+        for gid, g in enumerate(self.opt.param_groups):
             lr = float(g["lr"])
             wd = float(g["weight_decay"])
             lr_vals.extend([lr, max(0.0, min(1.0, 1.0 - lr * wd))])
             wd0_vals.append(1.0 if wd == 0.0 else 0.0)
+            # r_t = min(1, cx_age/N_ramp); age=0 -> ramp=0 -> QAP no-op.
+            cx_ramps.append(min(1.0, ages[gid] / cx_ramp_n) if lmax > 0.0 else 0.0)
         t = torch.tensor(lr_vals, dtype=torch.float32, device=self.device)
         idx = torch.arange(self.G, device=self.device) * _H_STRIDE
         self.hyper.index_copy_(0, idx, t[0::2])
         self.hyper.index_copy_(0, idx + 6, t[1::2])
         self.hyper.index_copy_(0, idx + 19,
                                torch.tensor(wd0_vals, dtype=torch.float32,
+                                            device=self.device))
+        self.hyper.index_copy_(0, idx + 21,
+                               torch.full((self.G,), lmax, dtype=torch.float32,
+                                          device=self.device))
+        self.hyper.index_copy_(0, idx + 22,
+                               torch.tensor(cx_ramps, dtype=torch.float32,
                                             device=self.device))
 
     def recalib(self, ext):
@@ -541,7 +573,18 @@ class NativeBlapoPlan:
                 buf.copy_(src.to(device=buf.device, dtype=buf.dtype))
         self.opt.applied_steps = int(sd.get("applied_steps", self.opt.applied_steps))
 
-    def step(self, ext):
+    def step(self, ext, commit: bool = True):
+        """Issue the fused kernel(s).
+
+        R1: `commit=False` means the transaction was aborted before any state
+        mutation. We never call a kernel in that case from BLAPO.step(); the
+        parameter is kept so the double-buffer contract is explicit: when a
+        device-side gate skips a kernel, the Python swap must be a semantic
+        no-op, achieved by copying d -> d_next before swapping.
+        """
+        if not commit:
+            self._noop_double_buffer_swap()
+            return
         grads = []
         for e in self.entries:
             gp = e["p"].grad

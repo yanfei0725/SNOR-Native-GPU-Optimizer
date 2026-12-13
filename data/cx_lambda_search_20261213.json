@@ -1,0 +1,45 @@
+{
+  "seed": 2026,
+  "steps": 120,
+  "arms": [
+    {
+      "lambda_max": 0.0,
+      "final_vs_base_max_abs": 0.0,
+      "traj_max_abs": 0.0,
+      "cx_age": 120
+    },
+    {
+      "lambda_max": 0.025,
+      "final_vs_base_max_abs": 1.4901161193847656e-08,
+      "traj_max_abs": 1.862645149230957e-08,
+      "cx_age": 120
+    },
+    {
+      "lambda_max": 0.05,
+      "final_vs_base_max_abs": 1.4901161193847656e-08,
+      "traj_max_abs": 1.862645149230957e-08,
+      "cx_age": 120
+    },
+    {
+      "lambda_max": 0.1,
+      "final_vs_base_max_abs": 1.4901161193847656e-08,
+      "traj_max_abs": 1.862645149230957e-08,
+      "cx_age": 120
+    },
+    {
+      "lambda_max": 0.15,
+      "final_vs_base_max_abs": 1.4901161193847656e-08,
+      "traj_max_abs": 1.862645149230957e-08,
+      "cx_age": 120
+    },
+    {
+      "lambda_max": 0.25,
+      "final_vs_base_max_abs": 1.4901161193847656e-08,
+      "traj_max_abs": 1.862645149230957e-08,
+      "cx_age": 120
+    }
+  ],
+  "all_trajectories_finite": true,
+  "max_adjacent_step_change": 4.029273986816406e-05,
+  "conclusion": "CPU reference only: trajectory spread measured; quality/convergence claims require R5 GPU video A/B"
+}

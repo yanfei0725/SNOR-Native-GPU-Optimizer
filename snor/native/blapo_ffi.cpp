@@ -117,7 +117,18 @@ __device__ __forceinline__ float b_stored(float v, int dtype) {
 #define B_H_STRIDE 24
 // hyper: 0 lr, 1 beta_o, 2 beta_r, 3 eps, 4 eps_c, 5 d_safe, 6 a_g,
 //        7 rho, 8 cap_max, 9 t_min, 10 kappa, 11 tau_s, 12 tau_h,
-//        13 delta_rate, 14 tmax, 15 c_g, 16 c_r, 17 alpha, 18 eps_w
+//        13 delta_rate, 14 tmax, 15 c_g, 16 c_r, 17 alpha, 18 eps_w,
+//        19 wd0_flag, 20 epsc_eq_eps_flag,
+//        21 cx_lambda_max, 22 cx_ramp (r_t), 23 reserved
+// BLAPO-CX: lambda_max=0 or ramp=0 -> identity (strict BLAPO equivalence).
+__device__ __forceinline__ float b_cx_denom(float denom, float q_clip, float eps,
+                                             float lambda_max, float ramp) {
+    if (lambda_max <= 0.0f || ramp <= 0.0f) return denom;
+    float ratio = q_clip / fmaxf(q_clip + denom + eps, eps);
+    float lambda = fminf(lambda_max, ramp * ratio);
+    // fmaf form: D* = D + lambda*(q_c - D)
+    return fmaf(lambda, q_clip - denom, denom);
+}
 
 __device__ __forceinline__ u64 b_i(const long long* I, int t, int k) {
     return (u64)I[t * B_I_STRIDE + k];
@@ -466,6 +477,9 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
                 float d_new_o = fmaf(beta_o, d_old_o, (1.0f - beta_o));
                 float vhat = v_opt_n / fmaxf(d_new_o, d_safe);
                 float denom = vhat + eps;
+                // BLAPO-CX: QAP preconditioner (no-op when lambda_max==0).
+                denom = b_cx_denom(denom, q_clip, eps,
+                                   b_h(H, g, 21), b_h(H, g, 22));
                 float m_u = q_clip / (denom + eps_c);
 #if SNOR_TRUST_SQ
                 // A = max(rw2m + eps_w, kappa^2*rg^2) >= 0，dcap^2 = rho^2*A。
@@ -778,6 +792,9 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
                 float d_new_o = fmaf(be_o, d_old_o, 1.0f - be_o);
                 float vhat = v_opt_n / fmaxf(d_new_o, d_safe);
                 float denom = vhat + eps;
+                // BLAPO-CX: QAP preconditioner (no-op when lambda_max==0).
+                denom = b_cx_denom(denom, q_clip, eps,
+                                   b_h(H, g, 21), b_h(H, g, 22));
                 float m_u = q_clip / (denom + eps_c);
 #if SNOR_TRUST_SQ
                 // A = max(rw2m + eps_w, kappa^2*rg^2) >= 0，dcap^2 = rho^2*A。
@@ -1298,6 +1315,9 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                 float d_new_o = fmaf(be_o, d_old_o, 1.0f - be_o);
                 float vhat = v_opt_n / fmaxf(d_new_o, d_safe);
                 float denom = vhat + eps;
+                // BLAPO-CX: QAP preconditioner (no-op when lambda_max==0).
+                denom = b_cx_denom(denom, q_clip, eps,
+                                   b_h(H, g, 21), b_h(H, g, 22));
                 float m_u = q_clip / (denom + eps_c);
 #if SNOR_TRUST_SQ
                 // A = max(rw2m + eps_w, kappa^2*rg^2) >= 0，dcap^2 = rho^2*A。
