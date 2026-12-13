@@ -130,6 +130,24 @@ __device__ __forceinline__ float b_cx_denom(float denom, float q_clip, float eps
     return fmaf(lambda, q_clip - denom, denom);
 }
 
+// BLAPO-CX FIX: repaired QAP as a bounded multiplier on the FINAL step.
+// Old b_cx_denom was a mathematical no-op: c*inv = dcap/sqrt(q_c+eps_c*D)
+// cancels denom (below float32 ULP).  Feeding q_step only into c (m_u) also
+// fails in the c=1 limit branch (the DEFAULT: dcap~0.02, m_u~1).
+// The only form effective in BOTH trust branches is a gain on inv:
+//     q_step = q_c + lambda*(D - q_c),  gain = sqrt(q_c / q_step)
+// lambda<=0.25 => q_step/q_c in [0.75,1.25] => gain in [0.894,1.155], bounded.
+// lambda=0 or ramp=0 => q_step==q_c => gain==1 EXACTLY (bit-exact hot start).
+// EMA state keeps original q_c.  See docs/BLAPO_CX_FIX.md.
+__device__ __forceinline__ float b_cx_gain(float q_clip, float denom, float eps,
+                                            float lambda_max, float ramp) {
+    if (lambda_max <= 0.0f || ramp <= 0.0f) return 1.0f;
+    float ratio = q_clip / fmaxf(q_clip + denom + eps, eps);
+    float lambda = fminf(lambda_max, ramp * ratio);
+    float q_step = fmaf(lambda, denom - q_clip, q_clip);
+    return rsqrtf(fmaxf(q_step / fmaxf(q_clip, eps), eps));
+}
+
 __device__ __forceinline__ u64 b_i(const long long* I, int t, int k) {
     return (u64)I[t * B_I_STRIDE + k];
 }
@@ -477,9 +495,12 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
                 float d_new_o = fmaf(beta_o, d_old_o, (1.0f - beta_o));
                 float vhat = v_opt_n / fmaxf(d_new_o, d_safe);
                 float denom = vhat + eps;
-                // BLAPO-CX: QAP preconditioner (no-op when lambda_max==0).
-                denom = b_cx_denom(denom, q_clip, eps,
-                                   b_h(H, g, 21), b_h(H, g, 22));
+                // BLAPO-CX FIX: bounded gain on the final inv (see b_cx_gain).
+                // q_clip / denom / m_u / c keep their ORIGINAL BLAPO values;
+                // cx_gain is applied to _mfo_inv after the branch below, so the
+                // step changes in BOTH trust branches.  lambda=0 -> gain==1.
+                float cx_gain = b_cx_gain(q_clip, denom, eps,
+                                          b_h(H, g, 21), b_h(H, g, 22));
                 float m_u = q_clip / (denom + eps_c);
 #if SNOR_TRUST_SQ
                 // A = max(rw2m + eps_w, kappa^2*rg^2) >= 0，dcap^2 = rho^2*A。
@@ -533,6 +554,9 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
                     c = fminf(c, cap_max);
                     _mfo_inv = rsqrtf(fmaxf(denom + eps, 0.0f));
                 }
+                // BLAPO-CX FIX: apply bounded gain to the final inv. Effective
+                // in both trust branches; gain==1 exact when lambda==0.
+                _mfo_inv *= cx_gain;
 #if SNOR_ALERT_XMUL
                 float alert = (sat_m > tau_s &&
                                v_raw_n + eps > tau_h * fmaxf(v_opt_n + eps, eps))
@@ -801,9 +825,12 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
                 float d_new_o = fmaf(be_o, d_old_o, 1.0f - be_o);
                 float vhat = v_opt_n / fmaxf(d_new_o, d_safe);
                 float denom = vhat + eps;
-                // BLAPO-CX: QAP preconditioner (no-op when lambda_max==0).
-                denom = b_cx_denom(denom, q_clip, eps,
-                                   b_h(H, g, 21), b_h(H, g, 22));
+                // BLAPO-CX FIX: bounded gain on the final inv (see b_cx_gain).
+                // q_clip / denom / m_u / c keep their ORIGINAL BLAPO values;
+                // cx_gain is applied to _mfo_inv after the branch below, so the
+                // step changes in BOTH trust branches.  lambda=0 -> gain==1.
+                float cx_gain = b_cx_gain(q_clip, denom, eps,
+                                          b_h(H, g, 21), b_h(H, g, 22));
                 float m_u = q_clip / (denom + eps_c);
 #if SNOR_TRUST_SQ
                 // A = max(rw2m + eps_w, kappa^2*rg^2) >= 0，dcap^2 = rho^2*A。
@@ -857,6 +884,9 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
                     c = fminf(c, cap_max);
                     _mfo_inv = rsqrtf(fmaxf(denom + eps, 0.0f));
                 }
+                // BLAPO-CX FIX: apply bounded gain to the final inv. Effective
+                // in both trust branches; gain==1 exact when lambda==0.
+                _mfo_inv *= cx_gain;
 #if SNOR_ALERT_XMUL
                 float alert = (sat_m > tau_s &&
                                v_raw_n + eps > tau_h * fmaxf(v_opt_n + eps, eps))
@@ -1333,9 +1363,12 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                 float d_new_o = fmaf(be_o, d_old_o, 1.0f - be_o);
                 float vhat = v_opt_n / fmaxf(d_new_o, d_safe);
                 float denom = vhat + eps;
-                // BLAPO-CX: QAP preconditioner (no-op when lambda_max==0).
-                denom = b_cx_denom(denom, q_clip, eps,
-                                   b_h(H, g, 21), b_h(H, g, 22));
+                // BLAPO-CX FIX: bounded gain on the final inv (see b_cx_gain).
+                // q_clip / denom / m_u / c keep their ORIGINAL BLAPO values;
+                // cx_gain is applied to _mfo_inv after the branch below, so the
+                // step changes in BOTH trust branches.  lambda=0 -> gain==1.
+                float cx_gain = b_cx_gain(q_clip, denom, eps,
+                                          b_h(H, g, 21), b_h(H, g, 22));
                 float m_u = q_clip / (denom + eps_c);
 #if SNOR_TRUST_SQ
                 // A = max(rw2m + eps_w, kappa^2*rg^2) >= 0，dcap^2 = rho^2*A。
@@ -1389,6 +1422,9 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                     c = fminf(c, cap_max);
                     _mfo_inv = rsqrtf(fmaxf(denom + eps, 0.0f));
                 }
+                // BLAPO-CX FIX: apply bounded gain to the final inv. Effective
+                // in both trust branches; gain==1 exact when lambda==0.
+                _mfo_inv *= cx_gain;
 #if SNOR_ALERT_XMUL
                 float alert = (sat_m > tau_s &&
                                v_raw_n + eps > tau_h * fmaxf(v_opt_n + eps, eps))

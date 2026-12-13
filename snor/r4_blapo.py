@@ -43,11 +43,54 @@ def cx_lambda(q_clip, denom, eps, ramp: float, lambda_max: float):
 
 
 def cx_preconditioner(q_clip, denom, eps, ramp: float, lambda_max: float):
-    """D* = (1-lambda)*D + lambda*q_c, fmaf 形式 D + lambda*(q_c - D)."""
+    """DEPRECATED (mathematical no-op in the trust-active branch).
+
+    Old D* = D + lambda*(q_c - D).  In the trust branch the effective step is
+    c*inv = Delta / sqrt(q_c + eps_c*D): denom is cancelled and only survives
+    inside eps_c*D (~1e-8), below float32 ULP.  Kept for checkpoint/API
+    compatibility; NOT used by step() any more.  See docs/BLAPO_CX_FIX.md.
+    """
     lam = cx_lambda(q_clip, denom, eps, ramp, lambda_max)
     if isinstance(lam, torch.Tensor) and bool((lam == 0).all()):
         return denom
     return denom + lam * (q_clip - denom)
+
+
+def cx_step_energy(q_clip, denom, eps, ramp: float, lambda_max: float):
+    """Repaired QAP (dual form): q_step = q_c + lambda*(D - q_c).
+
+    The QAP blend must act on the DOMINANT term of the effective step.
+    Since c*inv = Delta / sqrt(q_c + eps_c*D) (denom cancels), q_c -- not
+    denom -- controls the step.  Blending q_c toward the historical EMA D
+    therefore makes lambda effective in BOTH trust branches, while keeping
+    the same history/current convex-combination semantics.
+
+    Only the STEP-SIZE energy is changed; the EMA state v_opt/v_raw still
+    consumes the original q_c, so history meaning is untouched.
+    lambda=0 or ramp=0 -> q_step == q_c bit-exactly (hot-start equivalence).
+    q_step > 0 for q_c>0, D>0, 0<=lambda<=1 (verified over 1e-8..1e8).
+    """
+    lam = cx_lambda(q_clip, denom, eps, ramp, lambda_max)
+    if isinstance(lam, torch.Tensor) and bool((lam == 0).all()):
+        return q_clip
+    return q_clip + lam * (denom - q_clip)
+
+
+def cx_step_gain(q_clip, q_step):
+    """Multiplier applied to inv so CX is effective in BOTH trust branches.
+
+        gain = sqrt(q_c / q_step)
+
+    q_step = q_c + lambda*(D - q_c) (lambda<=0.25) -> q_step/q_c in [0.75, 1.25],
+    so gain is bounded in ~[0.894, 1.155].  lambda=0 -> q_step==q_c -> gain==1
+    EXACTLY (sqrt(1)=1), preserving bit-exact hot start.  Applied to inv, the
+    step c*inv*gc changes in BOTH the c=1 (limit) branch and the active branch;
+    applying it only to c (via m_u) fails in the active branch.  EMA state keeps
+    the original q_c.  See docs/BLAPO_CX_FIX.md.
+    """
+    if q_step is q_clip:
+        return torch.ones_like(q_clip)
+    return torch.sqrt(q_clip / q_step)
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -698,14 +741,22 @@ class BLAPO(Optimizer):
                     lam = (q_clip / (q_clip + denom + eps)).clamp(max=0.25)
                     denom = (1.0 - lam) * denom + lam * q_clip
 
-                # ---- BLAPO-CX: QAP 连续预条件器 ----
-                # r_t = min(1, cx_age/N_ramp); lambda = min(lambda_max, r_t*ratio).
-                # cx_age=0 或 lambda_max=0 时 denom 逐位不变 -> 严格等价旧 BLAPO。
+                # ---- BLAPO-CX: repaired QAP (dual form, acts on q_c) ----
+                # Old form modified denom -> cancelled by c*inv in trust branch
+                # (mathematical no-op).  New form blends the STEP-SIZE energy
+                # q_c toward historical D, which is the dominant surviving term
+                # in c*inv = Delta/sqrt(q_c + eps_c*D).  EMA state above already
+                # consumed the original q_c, so history meaning is unchanged.
+                # lambda=0 / cx_age=0 -> q_step == q_c bit-exactly.
+                q_step = q_clip
                 if self.cx_enabled and self.cx_lambda_max > 0.0 and self.cx_age[gid] > 0:
                     ramp = min(1.0, self.cx_age[gid] / self.cx_ramp)
-                    denom = cx_preconditioner(
+                    q_step = cx_step_energy(
                         q_clip, denom, eps, ramp, self.cx_lambda_max)
 
+                # m_u uses ORIGINAL q_c: trust branch selection / c stay exactly
+                # as old BLAPO.  CX acts through a bounded gain on inv below,
+                # which is the ONLY place effective in both trust branches.
                 m_u = q_clip / (denom + eps_c)
                 rw = torch.sqrt(rw2 + eps_w)
                 delta_cap = rho * torch.maximum(rw, kappa * r_group.to(rw.device))
@@ -736,6 +787,11 @@ class BLAPO(Optimizer):
                 c = c.abs()
 
                 inv = torch.rsqrt(denom + eps)
+                # CX step gain: scale inv by sqrt(q_c / q_step).  This multiplies
+                # the final step in BOTH trust branches (unlike touching c, which
+                # dies in the c=1 branch).  lambda=0 -> gain exactly 1.
+                if q_step is not q_clip:
+                    inv = inv * cx_step_gain(q_clip, q_step)
                 u = gc * inv[idx]
                 if self.smooth_bound:
                     tau = smooth_k * torch.sqrt(m_u)[idx] + eps

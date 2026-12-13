@@ -215,3 +215,35 @@ BLAPO 梯度步 `v = -lr·c·inv·gc`，其中 `gc=clip(g,±T)` 逐元素保号�
 保号恒等式、无保护的上升复现、对抗输入下 `⟨v,g⟩≤0`、默认逐位等价、
 O(1) 无分配、真实 `alpha=-1.5` 下严格下降。
 未验证：GPU ISA 指令数（本机无编译器/显卡），不宣称性能收益。
+
+## 13. BLAPO-CX QAP no-op 修复（2026-12-13）
+
+**旧 QAP 作废**：`D*=D+λ(q_c−D)` 在 Trust 激活分支被约成恒等——
+`c·inv = Δ/√(q_c+eps_c·D)`，denom 只在 `eps_c·D≈1e-8` 残留，低于
+float32 ULP(1.19e-7)；MFO-1（`_s_raw=Δ·rsqrt(q_c+eps_c·B)`）精确 0。
+默认限幅分支（dcap≈0.02, m_u≈1）同样几乎无效。native 实测 lmax 0 vs 0.25
+逐位零差异。提交的 `blapo_ffi.dll` 是脏产物（219136B，与源码重编的
+220160B 差 1.46e-6）；源码干净。
+
+**修复**：λ 改作用在最终 inv 上的有界增益，D/c/EMA 全保持旧 BLAPO 原值：
+
+```
+q_step = q_c + λ(D − q_c)        # λ = min(λ_max, r_t·q_c/(q_c+D+eps)) 不变
+gain   = sqrt(q_c / q_step)       # λ≤0.25 -> gain∈[0.894,1.155]
+inv'   = inv · gain
+```
+
+只有作用在 inv 上，限幅分支（c=1, step=inv·gc）与激活分支（step=c·inv·gc）
+才同时生效；作用在 c（经 m_u）在激活分支全 0，已证伪。
+λ=0/ramp=0 → gain==1 精确 → 热启动逐位等价；EMA 仍用原 q_c。
+
+落点：`snor/r4_blapo.py`（`cx_step_gain`/inv 乘 gain；`cx_preconditioner`
+标 DEPRECATED 仅兼容）、`snor/native/blapo_ffi.cpp`（`b_cx_gain`，三处 stat
+kernel 的 `_mfo_inv *= cx_gain`）、`snor/native/blapo_cuda.cu`（`cx_gain`）。
+详见 `docs/BLAPO_CX_FIX.md`。
+
+验证：`snor/tests/test_cx_fix_cpu.py` 6 项全过（`ALL_CX_FIX_CPU_OK`），
+真实 step 的 max|d| 从 0 变 5.364e-07，热启动第一步逐位等价。
+全套 7 个 CPU 套件回归通过。
+未验证：GPU kernel 未编译（无编译器/显卡）；仓库 DLL 仍是旧二进制，
+**必须重编替换**才能让 native 生效。gain 有界 ±11%，不宣称质量/收敛收益。

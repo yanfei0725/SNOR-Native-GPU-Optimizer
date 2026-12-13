@@ -119,6 +119,20 @@ __device__ __forceinline__ float cx_denom(float denom, float q_clip, float eps,
     return fmaf(fminf(lambda_max, ramp * ratio), q_clip - denom, denom);
 }
 
+// BLAPO-CX FIX: bounded gain on the final inv (see HIP b_cx_gain).
+// cx_denom was a no-op (cancels in c*inv); feeding q_step only into c also
+// fails in the c=1 limit branch.  gain = sqrt(q_c/(q_c+lambda*(D-q_c))),
+// bounded ~[0.894,1.155], effective in BOTH trust branches, exactly 1 when
+// lambda=0.  EMA state keeps original q_c.  See docs/BLAPO_CX_FIX.md.
+__device__ __forceinline__ float cx_gain(float q_clip, float denom, float eps,
+                                          float lambda_max, float ramp) {
+    if (lambda_max <= 0.f || ramp <= 0.f) return 1.f;
+    float ratio = q_clip / fmaxf(q_clip + denom + eps, eps);
+    float lambda = fminf(lambda_max, ramp * ratio);
+    float q_step = fmaf(lambda, denom - q_clip, q_clip);
+    return rsqrtf(fmaxf(q_step / fmaxf(q_clip, eps), eps));
+}
+
 __device__ __forceinline__ int group_of(int b, const int* gfirst, int ngroups) {
     int gg = 0;
     for (int gi = 0; gi < ngroups; ++gi)
@@ -251,10 +265,11 @@ __global__ void blapo_cuda_fused(const int64_t* __restrict__ ptrs,
     const float dr_n = br * dr + (1.f - br);
 
     float den = vo_n / fmaxf(do_n, d_safe) + eps;
-    // BLAPO-CX QAP: no-op when CX is disabled (default). The host passes
-    // cx_lambda_max/cx_ramp via the extra launcher args; see cx_denom().
-    den = cx_denom(den, q_clip, eps, cx_lambda_max, cx_ramp);
-    const float inv = rsqrtf(den);
+    // BLAPO-CX FIX: bounded gain on the final inv.  q_clip / den / mu / c keep
+    // ORIGINAL BLAPO values; gain is applied to inv after mu/c so the step
+    // changes in both trust branches.  lambda=0 -> gain==1 (bit-exact).
+    const float cx_g = cx_gain(q_clip, den, eps, cx_lambda_max, cx_ramp);
+    const float inv = rsqrtf(den) * cx_g;
     const float mu = q_clip / (den + eps_c);
     const float rw = sqrtf(rw2 + eps_w);
     const float cap = rho * fmaxf(rw, kappa * rg);
