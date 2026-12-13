@@ -136,16 +136,19 @@ __device__ __forceinline__ float b_cx_denom(float denom, float q_clip, float eps
 // fails in the c=1 limit branch (the DEFAULT: dcap~0.02, m_u~1).
 // The only form effective in BOTH trust branches is a gain on inv:
 //     q_step = q_c + lambda*(D - q_c),  gain = sqrt(q_c / q_step)
-// lambda<=0.25 => q_step/q_c in [0.75,1.25] => gain in [0.894,1.155], bounded.
-// lambda=0 or ramp=0 => q_step==q_c => gain==1 EXACTLY (bit-exact hot start).
-// EMA state keeps original q_c.  See docs/BLAPO_CX_FIX.md.
+// Upper side is naturally bounded (q_step >= (1-lambda)q_c -> gain <= 1.1547
+// at lambda=0.25).  Lower side is UNBOUNDED when D >> q_c (gradient collapse /
+// d_safe dominance), so it is clamped to [0.8, 1.25] -- an unbounded shrink is
+// not "bounded gain".  lambda=0 or ramp=0 => gain==1 EXACTLY (bit-exact hot
+// start).  EMA state keeps original q_c.  See docs/BLAPO_CX_FIX.md.
 __device__ __forceinline__ float b_cx_gain(float q_clip, float denom, float eps,
                                             float lambda_max, float ramp) {
     if (lambda_max <= 0.0f || ramp <= 0.0f) return 1.0f;
     float ratio = q_clip / fmaxf(q_clip + denom + eps, eps);
     float lambda = fminf(lambda_max, ramp * ratio);
     float q_step = fmaf(lambda, denom - q_clip, q_clip);
-    return rsqrtf(fmaxf(q_step / fmaxf(q_clip, eps), eps));
+    float g = rsqrtf(fmaxf(q_step / fmaxf(q_clip, eps), eps));
+    return fminf(1.25f, fmaxf(0.8f, g));
 }
 
 __device__ __forceinline__ u64 b_i(const long long* I, int t, int k) {

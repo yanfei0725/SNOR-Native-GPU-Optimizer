@@ -76,21 +76,28 @@ def cx_step_energy(q_clip, denom, eps, ramp: float, lambda_max: float):
     return q_clip + lam * (denom - q_clip)
 
 
-def cx_step_gain(q_clip, q_step):
+def cx_step_gain(q_clip, q_step, lo: float = 0.8, hi: float = 1.25):
     """Multiplier applied to inv so CX is effective in BOTH trust branches.
 
-        gain = sqrt(q_c / q_step)
+        gain = clamp(sqrt(q_c / q_step), lo, hi)
 
-    q_step = q_c + lambda*(D - q_c) (lambda<=0.25) -> q_step/q_c in [0.75, 1.25],
-    so gain is bounded in ~[0.894, 1.155].  lambda=0 -> q_step==q_c -> gain==1
-    EXACTLY (sqrt(1)=1), preserving bit-exact hot start.  Applied to inv, the
-    step c*inv*gc changes in BOTH the c=1 (limit) branch and the active branch;
-    applying it only to c (via m_u) fails in the active branch.  EMA state keeps
-    the original q_c.  See docs/BLAPO_CX_FIX.md.
+    q_step = q_c + lambda*(D - q_c).  When D >> q_c (gradient collapses while
+    the EMA lags, or d_safe dominates), q_step/q_c is unbounded above and the
+    raw sqrt(q_c/q_step) tends to 0 -- an unbounded step shrink, which is NOT
+    "bounded gain".  The upper side is naturally bounded: q_step >= (1-lambda)q_c
+    for D>=0, so gain <= 1/sqrt(1-lambda) = 1.1547 at lambda=0.25.  The lower
+    side is clamped explicitly to lo=0.8 (= 1/(1+lambda_max)); hi=1.25 matches
+    the upper bound with margin.
+
+    lambda=0 -> q_step==q_c -> gain==1 EXACTLY (sqrt(1)=1, clamp keeps 1).
+    Applied to inv, the step c*inv*gc changes in BOTH the c=1 (limit) branch and
+    the active branch; applying it only to c (via m_u) fails in the active
+    branch.  EMA state keeps the original q_c.  See docs/BLAPO_CX_FIX.md.
     """
     if q_step is q_clip:
         return torch.ones_like(q_clip)
-    return torch.sqrt(q_clip / q_step)
+    raw = torch.sqrt(q_clip / q_step)
+    return raw.clamp(min=lo, max=hi)
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -199,6 +206,8 @@ class BLAPO(Optimizer):
         cx_enabled: bool = True,
         cx_lambda_max: float = 0.0,
         cx_ramp: int = 512,
+        # ---- SVO-X view layer (default on; SNOR_SVO=0 rolls back) ----
+        svo_enabled: bool = True,
     ):
         self._param_names = dict(param_names or {})
         if lr < 0 or not 0.0 < beta < 1.0:
@@ -267,6 +276,23 @@ class BLAPO(Optimizer):
         self.lion_branches = _env_flag("SNOR_R4_LION_BRANCH", lion_branches)
         self.smooth_bound = _env_flag("SNOR_R4_SMOOTH_BOUND", smooth_bound)
         self._native_plan = None
+        # ---- SVO-X: execution policy (default on, one env var rolls back) ----
+        # This is a *view* layer: svo_enabled=True routes the reference path's
+        # per-block commit through snor.svo.transition, which is mathematically
+        # identical to the inline torch.where(valid, ...) it replaces.  Set
+        # SNOR_SVO=0 to restore the exact pre-SVO code path.  No new state and
+        # no extra gradient scan is introduced.
+        try:
+            from .svo.policy import resolve_policy
+        except ImportError:
+            from svo.policy import resolve_policy
+        self.svo_enabled = _env_flag("SNOR_SVO", bool(svo_enabled))
+        self._svo_policy = resolve_policy(
+            cx_lambda_max=self.cx_lambda_max,
+            native_plan=False,
+            svo_enabled=self.svo_enabled,
+        )
+        self._svo_last = None  # last BlockTransition (diagnostic only)
         # Cold-start elimination: build the full static plan at construction,
         # NOT lazily inside the first step. Descriptors, state buffers, group
         # d, hyper table and launch grid are all fixed here. Params' data_ptr
@@ -465,6 +491,21 @@ class BLAPO(Optimizer):
             k = max(block_min, n)
         return int(k)
 
+    def _svo_select(self, prev, cand, mask):
+        """Commit `cand` where `mask`, else keep `prev` bit-identically.
+
+        Routes through snor.svo.transition when SVO is enabled so the commit
+        contract lives in one place; SNOR_SVO=0 restores the inline
+        torch.where.  Both are the same operation for a 0-dim mask.
+        """
+        if self.svo_enabled:
+            try:
+                from .svo.transition import apply_transition
+            except ImportError:
+                from svo.transition import apply_transition
+            return apply_transition(prev, cand, mask)
+        return torch.where(mask, cand, prev)
+
     def enabled_report(self) -> dict:
         return dict(
             state="BlockState32(v_opt,v_raw,d_opt,d_raw,T,telemetry)",
@@ -480,6 +521,8 @@ class BLAPO(Optimizer):
             cx=dict(enabled=bool(self.cx_enabled),
                     lambda_max=self.cx_lambda_max, ramp=self.cx_ramp,
                     age=list(self.cx_age), version=self.cx_version),
+            svo=dict(enabled=bool(self.svo_enabled),
+                     policy=self._svo_policy.report()),
             groups=[g.get("group_name", "generic") for g in self.param_groups],
             adaptive_beta=self.adaptive_beta, hybrid_rank1=self.hybrid_rank1,
             beta_schedule=self.beta_schedule, relative_eps=self.relative_eps,
@@ -726,11 +769,11 @@ class BLAPO(Optimizer):
                 v_raw_n = v_raw * br + q_raw * (1.0 - br)
                 d_opt_n = d_opt * bo + (1.0 - bo)
                 d_raw_n = d_raw * br + (1.0 - br)
-                v_opt = torch.where(valid, v_opt_n, v_opt)
-                v_raw = torch.where(valid, v_raw_n, v_raw)
-                d_opt = torch.where(valid, d_opt_n, d_opt)
-                d_raw = torch.where(valid, d_raw_n, d_raw)
-                T = torch.where(valid, T, T_prev)
+                v_opt = self._svo_select(v_opt, v_opt_n, valid)
+                v_raw = self._svo_select(v_raw, v_raw_n, valid)
+                d_opt = self._svo_select(d_opt, d_opt_n, valid)
+                d_raw = self._svo_select(d_raw, d_raw_n, valid)
+                T = self._svo_select(T_prev, T, valid)
                 st.update(v_opt=v_opt, v_raw=v_raw, d_opt=d_opt, d_raw=d_raw, T=T)
 
                 vhat_opt = v_opt / d_opt.clamp_min(d_safe)
@@ -802,7 +845,7 @@ class BLAPO(Optimizer):
                 # same as c above: keeps magnitude, guarantees lr*c >= 0.
                 up = torch.addcmul(wf * a_g, u, c[idx],
                                    value=-abs(float(lr)))
-                new = torch.where(valid, up, wf)
+                new = self._svo_select(wf, up, valid)
                 p.copy_(new.reshape_as(p))
 
                 # Telemetry: no separate full-size Delta tensor is retained.
@@ -810,9 +853,9 @@ class BLAPO(Optimizer):
                     self._tree_reduce_sq(new - wf, counts, k, chunk_size) /
                     (self._tree_reduce_sq(wf, counts, k, chunk_size) + eps_w)
                 )
-                st["update_rms"] = torch.where(valid, upd_rms, st["update_rms"])
-                st["raw_energy"] = torch.where(valid, q_raw, st["raw_energy"])
-                st["flags"] = torch.where(valid, alert, st["flags"])
+                st["update_rms"] = self._svo_select(st["update_rms"], upd_rms, valid)
+                st["raw_energy"] = self._svo_select(st["raw_energy"], q_raw, valid)
+                st["flags"] = self._svo_select(st["flags"], alert, valid)
                 self.last_update_ratio[id(p)] = c
 
         if bool(group.get("host_progress", True)) and step_valid is not None:

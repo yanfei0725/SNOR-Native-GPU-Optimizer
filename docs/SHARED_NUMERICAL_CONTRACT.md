@@ -247,3 +247,34 @@ kernel 的 `_mfo_inv *= cx_gain`）、`snor/native/blapo_cuda.cu`（`cx_gain`）
 全套 7 个 CPU 套件回归通过。
 未验证：GPU kernel 未编译（无编译器/显卡）；仓库 DLL 仍是旧二进制，
 **必须重编替换**才能让 native 生效。gain 有界 ±11%，不宣称质量/收敛收益。
+
+## 14. SVO-X 可行性契约与 CX gain 钳制（2026-12-13）
+
+**CX gain 修正**：`gain=sqrt(q_c/q_step)` 在 `D≫q_c`（梯度骤降 / d_safe 主导）时
+无下界，raw gain 趋于 0，等于无界缩步——不满足 "Bounded CX Gain"。现显式钳制：
+
+```
+gain = clamp(sqrt(q_c/q_step), 0.8, 1.25)
+```
+
+上界 `1.1547` 由 `q_step ≥ (1−λ)q_c` 自然成立；下界 `0.8=1/(1+λ_max)` 显式给出。
+`λ=0` 走 `ones_like` 分支，仍逐位为 1。落点：`r4_blapo.cx_step_gain`、
+`blapo_ffi.cpp::b_cx_gain`、`blapo_cuda.cu::cx_gain`。此前文档的 `[0.894,1.155]`
+只在 `q≈D` 稳态成立，作废。
+
+**SVO-X 视图层**：新增 `snor/svo/`，复用 BLAPO 现有状态，不新增全尺寸 momentum、
+不加全局梯度扫描。四道门（finite/descent/trust/invariant）均 O(nblocks)。
+默认 block-local 提交；`SNOR_SVO_TXN=strict` 为诊断用全局模式，不会静默变默认。
+
+**接线与回滚**：`BLAPO(svo_enabled=True)` 默认开启，参考路径 9 处提交走
+`svo.transition.apply_transition`；`SNOR_SVO=0` 逐位恢复内联 `torch.where`，
+`test_svo_cpu.py::test_10` 验证一致。Python 参考提交粒度为每参数（严于
+block-local），native 为每 block。
+
+**调优**：新增 `snor/tuning/`，离线搜索 CTA/WORKERS/TILE/LDS，目标
+`min T_step s.t. parity∧spill=0∧state_invariant∧memory≤M`。缓存键为完整
+workload 指纹（arch/toolkit/compiler/dtype/规模/block/ABI），非 GPU 名。
+
+验证：`test_svo_cpu.py` 10 项（`ALL_SVO_CPU_OK`）、`test_tuning_cpu.py` 8 项
+（`ALL_TUNING_CPU_OK`）。未验证：HIP/CUDA 未重编，native 为源码级；真实训练
+质量与真机调优未做。详见 `docs/SVO_X.md`、`docs/R0_BASELINE_AUDIT.md`。

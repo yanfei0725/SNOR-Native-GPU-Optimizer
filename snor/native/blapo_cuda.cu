@@ -122,15 +122,17 @@ __device__ __forceinline__ float cx_denom(float denom, float q_clip, float eps,
 // BLAPO-CX FIX: bounded gain on the final inv (see HIP b_cx_gain).
 // cx_denom was a no-op (cancels in c*inv); feeding q_step only into c also
 // fails in the c=1 limit branch.  gain = sqrt(q_c/(q_c+lambda*(D-q_c))),
-// bounded ~[0.894,1.155], effective in BOTH trust branches, exactly 1 when
-// lambda=0.  EMA state keeps original q_c.  See docs/BLAPO_CX_FIX.md.
+// upper-bounded 1.1547 by construction, lower side clamped to 0.8 because
+// D>>q_c makes the raw gain unbounded; effective in BOTH trust branches,
+// exactly 1 when lambda=0.  EMA state keeps original q_c.
 __device__ __forceinline__ float cx_gain(float q_clip, float denom, float eps,
                                           float lambda_max, float ramp) {
     if (lambda_max <= 0.f || ramp <= 0.f) return 1.f;
     float ratio = q_clip / fmaxf(q_clip + denom + eps, eps);
     float lambda = fminf(lambda_max, ramp * ratio);
     float q_step = fmaf(lambda, denom - q_clip, q_clip);
-    return rsqrtf(fmaxf(q_step / fmaxf(q_clip, eps), eps));
+    float g = rsqrtf(fmaxf(q_step / fmaxf(q_clip, eps), eps));
+    return fminf(1.25f, fmaxf(0.8f, g));
 }
 
 __device__ __forceinline__ int group_of(int b, const int* gfirst, int ngroups) {
