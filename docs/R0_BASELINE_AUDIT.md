@@ -23,22 +23,33 @@ c71ae65dcd43704d5cc1856dfd77a1c99dc566bd8bd81e60190092cbe2e25f29  snor/native/bl
 19e0d5a78635b7eb4b8eb8deedb5f738f789a5684873d539d800bec0b14ad7de  snor/address.py
 ```
 
-## 3. DLL 事实（重要，未解决）
+## 3. DLL 事实（已于 2026-12-13 21:19 修复）
+
+**修复前（脏二进制）：**
 
 ```
 snor/native/blapo_ffi.dll   219136 B   mtime 2026-12-13 15:28
 sha256 ec0b03a5c461105bfa8b79aab33721ecaf99a1be7fdcc1a709e75ddb4dc9f951
 ```
 
-**这个 DLL 是脏二进制。** 证据：
+证据：DLL mtime `15:28` 早于 `blapo_ffi.cpp` mtime `21:08`；此前实测该 DLL 在
+`lmax=0` 时与训练路径 DLL 差 `1.46e-06`，从 CX 源码重编后降到 `3.7e-09`。
+**源码干净，提交的二进制不是那次编译的产物。**
 
-- DLL mtime `15:28` 早于 `blapo_ffi.cpp` mtime `21:08`（本日多次改源码后未重编）。
-- 此前实测：该 DLL 在 `lmax=0` 时与训练路径 DLL 差 `1.46e-06`；用 hipcc 从
-  CX 源码重编后（220160 B）差值降到 `3.7e-09`（native vs Python fp32 归约的正常差）。
-- 即：**源码干净，提交的二进制不是那次编译的产物。**
+**修复后：**
 
-结论：在重编替换 DLL 之前，native 路径跑的是旧代码，任何 CX / gain / Lyapunov
-的 native 结论都不成立。R0 的这条必须由有 GPU + hipcc 的机器闭环，本机无法完成。
+```
+snor/native/blapo_ffi.dll   221184 B   mtime 2026-12-13 21:19
+sha256 61a7794bf6af3db600ed4dfe6dbcc0b2f42dab0ac3c9fb9e57ad30a0c34729e5
+```
+
+从当前 `blapo_ffi.cpp` 用 hipcc (ROCm 7.2) `--offload-arch=gfx1100` 重编，
+`EXIT=0`，16 warning / 0 error，14 个导出符号齐全。旧 DLL 备份为
+`blapo_ffi.dll.dirty_backup_20261213`。
+
+**实测闭环**：重编后 native 上 `lmax 0 vs 0.25` 的 `max|Δw| = 6.26e-07`
+（旧 DLL 是精确 `0`），`lmax=0` 时 native vs Python 差 `2.27e-13`。
+详见 `docs/GPU_BASELINE_20261213.md`。
 
 ## 4. CX 在源码 vs 二进制的状态
 
@@ -77,8 +88,24 @@ sha256 ec0b03a5c461105bfa8b79aab33721ecaf99a1be7fdcc1a709e75ddb4dc9f951
 
 ## 8. 仍未验证（诚实清单）
 
-- GPU kernel 真实编译（HIP/CUDA）、ISA 指令数、occupancy、spill、step latency。
-- R0 要求的 DLL 重编与二进制级 CX 对照。
-- 真实训练质量：time-to-quality、视频盲评、固定 prompt 生成。
-- Lean 4 形式化（本机无工具链，仅提供 Python 可执行镜像 `svo/invariants.py`）。
-- R3 调优在真机上的实际搜索（selector/cache 逻辑已 CPU 验证，未跑真实 kernel）。
+**已完成（本轮 GPU 实测）**：
+
+- HIP DLL 重编 + 二进制级 CX 生效性对照（`6.26e-07`，旧为 `0`）。
+- native vs Python parity：`lmax=0` 差 `2.27e-13`。
+- §10.1 层 2 性能 baseline：单张量 4 档规模 + 32 张量 344M 模型。
+  native 8.893 ms/step、峰值 2882.7 MB；Python 参考 214.4 ms、5958.8 MB。
+- CX 开销实测为 0（4M 时 lmax 0 与 0.25 都是 10.519 ms）。
+
+**仍未验证**：
+
+- 训练质量：time-to-quality、验证 loss、视频盲评 —— 需要真实训练任务。
+- R2 执行优化：persistent CTA 调度、descriptor 直达、唯一写者 INE partial、
+  LDS/VGPR 调优、软件流水线、向量化读取 —— **全部未做**，当前数字是 baseline。
+- kernel 级细分：单 kernel 时间、occupancy、寄存器压力、spill、访存 stall
+  —— 未用 rocprof 采集。
+- CUDA 后端：本机无 NVIDIA 卡，`blapo_cuda.cu` 未编译验证。
+- 多 GPU / DDP / FSDP。
+- 调优系统接真实 kernel 跑搜索（逻辑已 CPU 验证）。
+- Lean 4 形式化（仅 Python 可执行镜像）。
+
+详见 `docs/GPU_BASELINE_20261213.md`。
