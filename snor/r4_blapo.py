@@ -692,8 +692,12 @@ class BLAPO(Optimizer):
                 s = w.square().sum()
                 ss = s if ss is None else ss + s
                 cnt += w.numel()
-            r_group = torch.sqrt(ss / max(cnt, 1) + eps_w) if ss is not None \
-                else torch.sqrt(torch.tensor(eps_w, device=self._default_device()))
+            # 2026-12-13: 原为 "... if ss is not None \\" 换行接 else 的续行写法。
+            # 任何格式化工具在反斜杠与 else 之间插入空行都会导致模块无法导入
+            # （SyntaxError: expected 'else' after 'if' expression），改为括号表达式。
+            r_group = torch.sqrt(
+                ss / max(cnt, 1) + eps_w) if ss is not None else torch.sqrt(
+                torch.tensor(eps_w, device=self._default_device()))
 
             for p in group["params"]:
                 # SRUA 参数由 _srua_step 单独处理，Python 参考路径不得重复更新
