@@ -191,3 +191,27 @@ CUDA ptrs-per-block 9）、保护区（guard 元素不得读写）、int32 溢�
 
 验证：CPU `test_r1_r2_cpu.py` 的 R2 部分；`snor/tests/bench_finite_scan_cpu.py`
 给出 A/B/C 的 CPU 逻辑成本（非 GPU 延迟）。不宣称 GPU 性能。
+
+## 12. Lyapunov 下降半空间保护（2026-12-13）
+
+BLAPO 梯度步 `v = -lr·c·inv·gc`，其中 `gc=clip(g,±T)` 逐元素保号，
+故 `⟨gc,g⟩ = Σ|gc_i||g_i| ≥ 0` 是恒等式，**不需内积归约**。
+因此 `⟨v,g⟩ ≤ 0 ⟺ lr·c ≥ 0`（`inv>0` 由 R1 finite gate 保证）。
+`lr·c<0` 只来自负 `branch_alpha` 或负 `lr`，二者会把更新翻成上升。
+
+保护：把块级标量投影到非负——`c ← |c|`、`lr ← |lr|`。
+用 `abs` 而非 clamp-to-0，**保留步长幅度**，同时杜绝"学反"与"原地打转"。
+
+零开销：每 block 循环外一次标量 `fabsf`（HIP/CUDA）或 `c.abs()`/`abs(lr)`
+（Python）；无第二遍梯度扫描、无归约、无全尺寸张量、无 per-element 运算。
+默认（`lr>0, alpha>=0`）逐位等价旧 BLAPO。
+
+落点：`snor/r4_blapo.py`（Python 参考）、`snor/native/blapo_ffi.cpp`
+（HIP 三处 stat kernel + 四处 step_scale + 非 fused 路径）、
+`snor/native/blapo_cuda.cu`（CUDA step_scale + c）。
+详见 `docs/LYAPUNOV_GUARD.md`。
+
+验证：`snor/tests/test_lyapunov_cpu.py` 6 项全过（`ALL_LYAPUNOV_CPU_OK`）：
+保号恒等式、无保护的上升复现、对抗输入下 `⟨v,g⟩≤0`、默认逐位等价、
+O(1) 无分配、真实 `alpha=-1.5` 下严格下降。
+未验证：GPU ISA 指令数（本机无编译器/显卡），不宣称性能收益。

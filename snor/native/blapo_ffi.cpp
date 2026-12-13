@@ -542,6 +542,15 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
 #endif
                 c *= s_alpha * (1.0f - 0.5f * alert);
+                // Lyapunov guard: gc=clip(g,-T,T) preserves sign so <gc,g>=sum
+                // |gc_i||g_i| >= 0 identically.  Step v=-lr*c*inv*gc therefore
+                // satisfies <v,g> = -lr*c*inv*<gc,g> <= 0 iff lr*c >= 0.
+                // lion alpha (s_alpha<0) is the only way to flip it -> ascent.
+                // Project onto the descent half-space with one scalar fabsf on
+                // the block-level c: |c| keeps the step magnitude, curing both
+                // ascent AND the zero-step stall.  No extra pass / reduction /
+                // per-element work; bit-exact no-op when alpha>=0 (default).
+                c = fabsf(c);
                 cf[b * 2] = c;
                 cf[b * 2 + 1] = _mfo_inv;
                 if (diag_on) bstore_bf(diag, total_blocks + b, q_raw);  // raw_energy BF16
@@ -596,7 +605,7 @@ __global__ void blapo_update(const long long* I, const int* X, int count,
         #if SNOR_WD0
         const bool wd0 = (b_h(H, g, 19) > 0.5f);   // host 精确判定 wd==0
         #endif
-        float step_scale = lr * c * inv;   // λ = η·c'·inv，循环外算一次
+        float step_scale = fabsf(lr) * c * inv;   // λ = η·c'·inv; lr projected via |lr| for Lyapunov guard
 
         float du = 0, w2 = 0;
         for (int j = tid; j < k; j += 256) {
@@ -617,10 +626,10 @@ __global__ void blapo_update(const long long* I, const int* X, int count,
 #else
                     float u = gc * inv;                    // preconditioned: register
                     #if SNOR_WD0
-                    if (wd0) nw = fmaf(-lr * c, u, wv);
-                    else      nw = fmaf(-lr * c, u, wv * ag);         // fused update, FP32
+                    if (wd0) nw = fmaf(-fabsf(lr) * c, u, wv);
+                    else      nw = fmaf(-fabsf(lr) * c, u, wv * ag);         // fused update, FP32
                     #else
-                    nw = fmaf(-lr * c, u, wv * ag);         // fused update, FP32
+                    nw = fmaf(-fabsf(lr) * c, u, wv * ag);         // fused update, FP32
                     #endif
 #endif
                     b_store(pp, i, nw, dtype);
@@ -857,6 +866,15 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
 #endif
                 c *= s_alpha * (1.0f - 0.5f * alert);
+                // Lyapunov guard: gc=clip(g,-T,T) preserves sign so <gc,g>=sum
+                // |gc_i||g_i| >= 0 identically.  Step v=-lr*c*inv*gc therefore
+                // satisfies <v,g> = -lr*c*inv*<gc,g> <= 0 iff lr*c >= 0.
+                // lion alpha (s_alpha<0) is the only way to flip it -> ascent.
+                // Project onto the descent half-space with one scalar fabsf on
+                // the block-level c: |c| keeps the step magnitude, curing both
+                // ascent AND the zero-step stall.  No extra pass / reduction /
+                // per-element work; bit-exact no-op when alpha>=0 (default).
+                c = fabsf(c);
                 cf[b * 2] = c;
                 cf[b * 2 + 1] = _mfo_inv;
                 vo[b] = v_opt_n;
@@ -878,7 +896,7 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
             #if SNOR_WD0
             const bool wd0 = (b_h(H, g, 19) > 0.5f);   // host 精确判定 wd==0
             #endif
-            float step_scale = lr * c * inv;   // λ = η·c'·inv
+            float step_scale = fabsf(lr) * c * inv;   // λ = η·c'·inv; Lyapunov descent guard
             for (int j = tid; j < k; j += 256) {
                 int i = start + j;
                 if (i < n) {
@@ -895,10 +913,10 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
                     float u = sg[j] * inv;
                     float nw;
                     #if SNOR_WD0
-                    if (wd0) nw = fmaf(-lr * c, u, wv);
-                    else      nw = fmaf(-lr * c, u, wv * ag);
+                    if (wd0) nw = fmaf(-fabsf(lr) * c, u, wv);
+                    else      nw = fmaf(-fabsf(lr) * c, u, wv * ag);
                     #else
-                    nw = fmaf(-lr * c, u, wv * ag);
+                    nw = fmaf(-fabsf(lr) * c, u, wv * ag);
                     #endif
 #endif
                     b_store(pp, i, nw, dtype);
@@ -1109,7 +1127,7 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
         #if SNOR_WD0
         const bool wd0 = (b_h(H, g, 19) > 0.5f);   // host 精确判定 wd==0
         #endif
-        float step_scale = lr * c * inv;   // λ = η·c'·inv，循环外算一次
+        float step_scale = fabsf(lr) * c * inv;   // λ = η·c'·inv; lr projected via |lr| for Lyapunov guard
 
         float du = 0, w2 = 0;
         for (int j = tid; j < k; j += 256) {
@@ -1130,10 +1148,10 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
 #else
                     float u = gc * inv;
                     #if SNOR_WD0
-                    if (wd0) nw = fmaf(-lr * c, u, wv);
-                    else      nw = fmaf(-lr * c, u, wv * ag);   // fused update, FP32
+                    if (wd0) nw = fmaf(-fabsf(lr) * c, u, wv);
+                    else      nw = fmaf(-fabsf(lr) * c, u, wv * ag);   // fused update, FP32
                     #else
-                    nw = fmaf(-lr * c, u, wv * ag);   // fused update, FP32
+                    nw = fmaf(-fabsf(lr) * c, u, wv * ag);   // fused update, FP32
                     #endif
 #endif
                     b_store(pp, i, nw, dtype);        // actual write-back
@@ -1380,6 +1398,11 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
 #endif
                 c *= s_alpha * (1.0f - 0.5f * alert);
+                // Lyapunov guard (see the other stat kernels): project the
+                // block-level c onto >= 0; gc is sign-preserving so <gc,g> >= 0
+                // and lr*c >= 0 is exactly the descent condition.  One scalar
+                // fmaxf, no per-element cost, no-op for default alpha>=0.
+                c = fabsf(c);
                 cf[b * 2] = c; cf[b * 2 + 1] = _mfo_inv;
                 vo[b] = v_opt_n; bstore_bf(vr, b, v_raw_n); tp[b] = T;
                 if (diag_on) bstore_bf(diag, total_blocks + b, q_raw);
@@ -1397,7 +1420,7 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
             #if SNOR_WD0
             const bool wd0 = (b_h(H, g, 19) > 0.5f);   // host 精确判定 wd==0
             #endif
-            float step_scale = lr * c * inv;   // λ = η·c'·inv
+            float step_scale = fabsf(lr) * c * inv;   // λ = η·c'·inv; Lyapunov descent guard
             for (int j = tid; j < k; j += 256) {
                 int i = start + j;
                 if (i < n) {
@@ -1410,10 +1433,10 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                     float u = gc * inv;
                     float nw;
                     #if SNOR_WD0
-                    if (wd0) nw = fmaf(-lr * c, u, wv);
-                    else      nw = fmaf(-lr * c, u, wv * ag);
+                    if (wd0) nw = fmaf(-fabsf(lr) * c, u, wv);
+                    else      nw = fmaf(-fabsf(lr) * c, u, wv * ag);
                     #else
-                    nw = fmaf(-lr * c, u, wv * ag);
+                    nw = fmaf(-fabsf(lr) * c, u, wv * ag);
                     #endif
 #endif
                     b_store(pp, i, nw, dtype);

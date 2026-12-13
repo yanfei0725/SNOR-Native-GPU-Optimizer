@@ -269,6 +269,10 @@ __global__ void blapo_cuda_fused(const int64_t* __restrict__ ptrs,
     const float h = (vr_n + eps) / (vo_n + eps);
     const float alert = (sat > tau_s && h > tau_h) ? 1.f : 0.f;
     c *= (1.f - 0.5f * alert);
+    // Lyapunov guard on c (symmetric with Python/HIP): gc preserves sign so
+    // <gc,g>=sum|gc_i||g_i| >= 0; step v=-|lr|*|c|*inv*gc is always descent.
+    // One scalar fabsf, no per-element / reduction cost, no-op for c>=0.
+    c = fabsf(c);
 
     cbuf[b] = c;
     invbuf[b] = inv;
@@ -281,8 +285,14 @@ __global__ void blapo_cuda_fused(const int64_t* __restrict__ ptrs,
     }
 
     // ---- pass 2: 更新（唯一写入者）+ INE 累加实际存下的值的平方 ----
+    // Lyapunov guard: gc=clip(g,-Tn,Tn) preserves sign so <gc,g>=sum|gc_i||g_i|
+    // >= 0 identically.  Step v=-step_scale*gc*inv has <v,g>=-step_scale*inv*
+    // <gc,g> <= 0 when step_scale>=0 and inv>0.  A negative lr is the only way
+    // to flip it -> ascent; |lr| projects back onto the descent half-space
+    // while KEEPING the step magnitude (no zero-step stall).  No per-element /
+    // reduction cost, no-op for lr>0.
     float acc = 0.f;
-    const float step_scale = lr * c;
+    const float step_scale = fabsf(lr) * c;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float gv = ld<T>(g + s + i);
         const float wv = ld<T>(w + s + i);

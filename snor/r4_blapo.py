@@ -722,12 +722,30 @@ class BLAPO(Optimizer):
                 alpha = float(st.get("branch_alpha", 1.0)) if self.lion_branches else 1.0
                 c = c * alpha * (1.0 - 0.5 * alert)
 
+                # ---- Lyapunov guard (zero per-element cost) ----
+                # gc = clip(g, -T, T) preserves sign, so <gc,g> = sum |gc_i||g_i|
+                # >= 0 identically.  The gradient step v = -lr*c*inv*gc then has
+                # <v,g> = -lr*c*inv*<gc,g> <= 0 as long as lr*c >= 0 and inv>0.
+                # alpha (lion branch) or a negative lr are the only ways to make
+                # lr*c < 0 -> ascent ("learn backwards").  Project back onto the
+                # descent half-space by taking |c|: unlike clamping to 0 this
+                # KEEPS the step magnitude, so it cures both "learn backwards"
+                # and "standing still".  One scalar abs on the block-level c:
+                # O(nblocks), no second gradient pass / inner-product reduction
+                # / full-size tensor.  Bit-exact to old BLAPO for c>=0 (default).
+                c = c.abs()
+
                 inv = torch.rsqrt(denom + eps)
                 u = gc * inv[idx]
                 if self.smooth_bound:
                     tau = smooth_k * torch.sqrt(m_u)[idx] + eps
                     u = u / torch.sqrt(1.0 + (u / tau).square())
-                up = torch.addcmul(wf * a_g, u, c[idx], value=-lr)
+                # lr>0 in every sane config; a negative lr is the other way
+                # lr*c can go negative and turn the step into ascent.  Project
+                # it with abs() as a Python scalar (no tensor op, zero cost),
+                # same as c above: keeps magnitude, guarantees lr*c >= 0.
+                up = torch.addcmul(wf * a_g, u, c[idx],
+                                   value=-abs(float(lr)))
                 new = torch.where(valid, up, wf)
                 p.copy_(new.reshape_as(p))
 
