@@ -566,9 +566,9 @@ class BLAPO(Optimizer):
         R1: commit=False 时只计算、不写回（权重与残差保持不变）。
         """
         try:
-            from .srua import srua_scalar_delta
+            from .srua import srua_scalar_delta, srua_update_scalar_gates
         except ImportError:
-            from srua import srua_scalar_delta
+            from srua import srua_scalar_delta, srua_update_scalar_gates
         if not commit:
             return
         # 按 group 计算 r_group（仅用该组的 SRUA 参数，精度语义变更已记录）
@@ -580,9 +580,18 @@ class BLAPO(Optimizer):
             # 单次张量归约：原本每个 gate 一次 .item() 同步（252 gate = 252 次/步）。
             # 现在整组拼一个向量，一次 sum().item()，同步次数 = 每组 1 次。
             flat = torch.cat([p.detach().float().reshape(-1) for p in gated])
-            cnt = flat.numel()
-            r_group = (float(flat.square().sum()) / max(cnt, 1)) ** 0.5
-            for p in gated:
+            r_group = (float(flat.square().sum()) / max(flat.numel(), 1)) ** 0.5
+            # 2026-12-15: scalar gates (numel==1) updated in one vectorized call
+            # (per-gate Python loop measured 1.05ms/gate -> 0.89s/step for 655 gates).
+            scalars = [p for p in gated if p.numel() == 1]
+            others = [p for p in gated if p.numel() != 1]
+            if scalars:
+                srua_update_scalar_gates(scalars, group, self.state,
+                                         self._srua.residuals, r_group,
+                                         self.applied_steps)
+                for p in scalars:
+                    self.last_update_ratio[id(p)] = torch.ones((), device=p.device)
+            for p in others:
                 delta = srua_scalar_delta(p, group, self.state[p],
                                           r_group, self.applied_steps)
                 self._srua.apply_delta(p, delta)
@@ -877,7 +886,10 @@ class BLAPO(Optimizer):
         并用块布局签名 + 形状校验防止错位加载。
         """
         sd = super().state_dict()
-        sd["_native"] = (self._native_plan.native_state_dict()
+        # 2026-12-15: export native arena state BY NAME (plan.export_state) so a
+        # resume survives, and when the parameter set grows only the matching
+        # params restore (new params start at zero, S_group recalibrates).
+        sd["_native"] = (self._native_plan.export_state()
                          if self._native_plan is not None else {})
         sd["_srua"] = self._srua.state_dict()
         # R1: counters are committed state; keep them across resume.
@@ -907,18 +919,32 @@ class BLAPO(Optimizer):
                                      ("applied_steps", "n_skipped", "aborted_steps")
                                      if k in ledger_sd})
             self.aborted_steps = self._ledger.aborted_steps
-        if nat and self._native_plan is not None:
-            self._native_plan.load_native_state(nat)
-            # load_native_state restores applied_steps from the native blob;
-            # re-apply the ledger value so the R1 counter block is authoritative.
-            if ledger_sd:
-                self.applied_steps = self._ledger.applied_steps
-        # 旧 ckpt 没有 _srua：SRUA 从 r=0 迁移（不能找回历史被吞掉的更新）
         if srua_sd:
             self._srua.load_state_dict(srua_sd)
         elif self._srua.enabled and self._srua_ids:
             print("[srua] legacy ckpt: residual initialized to 0 "
                   "(lost sub-ULP updates cannot be recovered)", flush=True)
+        # PyTorch Optimizer.load_state_dict casts state tensors to the param
+        # dtype (bf16 for gates); restore SRUA gate states to FP32 afterwards.
+        for g in self.param_groups:
+            for p in g["params"]:
+                if id(p) in self._srua_ids and p in self.state:
+                    st = self.state[p]
+                    for k, v in list(st.items()):
+                        if torch.is_tensor(v) and v.is_floating_point() \
+                                and v.dtype != torch.float32:
+                            st[k] = v.float()
+        if nat and self._native_plan is not None:
+            if "names" in nat:
+                n = self._native_plan.import_state(nat)
+                print(f"[blapo] native state restored: {n}/"
+                      f"{self._native_plan.count} params", flush=True)
+            else:
+                self._native_plan.load_native_state(nat)
+                # load_native_state restores applied_steps from the native blob;
+                # re-apply the ledger value so the R1 counter block is authoritative.
+                if ledger_sd:
+                    self.applied_steps = self._ledger.applied_steps
 
     def _default_device(self):
         for g in self.param_groups:

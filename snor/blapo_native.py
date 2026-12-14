@@ -290,14 +290,20 @@ class NativeBlapoPlan:
                     device = p.device
                 k = self._block_count(p, block_min, ratio)
                 n = p.numel()
+                pnames = getattr(opt, "_param_names", {}) or {}
                 entries.append(dict(p=p, gid=gid, k=k, n=n,
                                     nblocks=(n + k - 1) // k,
+                                    name=str(pnames.get(id(p),
+                                                        f"g{gid}_e{len(entries)}")),
                                     dtype=_dtype_code(p.dtype)))
         if not entries:
             raise RuntimeError("[blapo-native] no trainable parameters")
         self.device = device
         self.entries = entries
         self.count = len(entries)
+        self.names = [str(e.get("name", f"g{e['gid']}_e{i}"))
+                      for i, e in enumerate(entries)]
+        self.nblocks_list = [int(e["nblocks"]) for e in entries]
 
         block_off = 0
         for e in entries:
@@ -592,6 +598,84 @@ class NativeBlapoPlan:
                         f"current={tuple(buf.shape)}")
                 buf.copy_(src.to(device=buf.device, dtype=buf.dtype))
         self.opt.applied_steps = int(sd.get("applied_steps", self.opt.applied_steps))
+
+    # ---- optimizer state persistence (2026-12-15 cross-repo port) ----
+    # export by parameter NAME; when the parameter set matches exactly restore
+    # S_group directly (INE ready), otherwise recalibrate on the first step.
+    def export_state(self):
+        nb = self.total_blocks
+        return {
+            "version": 1,
+            "names": list(self.names),
+            "nblocks": list(self.nblocks_list),
+            "G": int(self.G),
+            "v_opt": self.v_opt[:nb].detach().to("cpu").clone(),
+            "T": self.T[:nb].detach().to("cpu").clone(),
+            "coef": self.coef[:2 * nb].detach().to("cpu").clone(),
+            "v_raw": self.v_raw[:nb].detach().to("cpu").clone(),
+            "d_opt": self.d_opt.detach().to("cpu").clone(),
+            "d_raw": self.d_raw.detach().to("cpu").clone(),
+            "S_group": self.S_group.detach().to("cpu").clone(),
+        }
+
+    def import_state(self, sd):
+        if not isinstance(sd, dict) or "names" not in sd:
+            return 0
+        old_names = list(sd.get("names") or [])
+        old_nb = [int(x) for x in (sd.get("nblocks") or [])]
+        if len(old_names) != len(old_nb):
+            return 0
+        v_opt = sd.get("v_opt"); T = sd.get("T")
+        coef = sd.get("coef"); v_raw = sd.get("v_raw")
+        if not (torch.is_tensor(v_opt) and torch.is_tensor(T)
+                and torch.is_tensor(coef) and torch.is_tensor(v_raw)):
+            return 0
+        old_off = {}
+        off = 0
+        for nm, nb in zip(old_names, old_nb):
+            old_off[nm] = (off, nb)
+            off += nb
+        exact = (old_names == self.names and old_nb == self.nblocks_list
+                 and v_opt.numel() == self.total_blocks)
+        restored = 0
+        if exact:
+            nb = self.total_blocks
+            self.v_opt[:nb].copy_(v_opt.to(self.device, self.v_opt.dtype))
+            self.T[:nb].copy_(T.to(self.device, self.T.dtype))
+            self.coef[:2 * nb].copy_(coef.to(self.device, self.coef.dtype))
+            self.v_raw[:nb].copy_(v_raw.to(self.device, self.v_raw.dtype))
+            restored = len(self.entries)
+        else:
+            for e in self.entries:
+                hit = old_off.get(e["name"])
+                if hit is None:
+                    continue
+                o, nb = hit
+                if nb != e["nblocks"]:
+                    continue
+                d0 = e["block_off"]; d1 = d0 + nb
+                self.v_opt[d0:d1].copy_(
+                    v_opt[o:o + nb].to(self.device, self.v_opt.dtype))
+                self.T[d0:d1].copy_(T[o:o + nb].to(self.device, self.T.dtype))
+                self.coef[2 * d0:2 * d1].copy_(
+                    coef[2 * o:2 * o + 2 * nb].to(self.device, self.coef.dtype))
+                self.v_raw[d0:d1].copy_(
+                    v_raw[o:o + nb].to(self.device, self.v_raw.dtype))
+                restored += 1
+        d_opt = sd.get("d_opt"); d_raw = sd.get("d_raw")
+        if (torch.is_tensor(d_opt) and torch.is_tensor(d_raw)
+                and d_opt.numel() == self.G and d_raw.numel() == self.G):
+            self.d_opt.copy_(d_opt.to(self.device, self.d_opt.dtype))
+            self.d_raw.copy_(d_raw.to(self.device, self.d_raw.dtype))
+            self.d_opt_next.copy_(self.d_opt)
+            self.d_raw_next.copy_(self.d_raw)
+        s_group = sd.get("S_group")
+        if exact and torch.is_tensor(s_group) and s_group.numel() == self.G:
+            self.S_group.copy_(s_group.to(self.device, self.S_group.dtype))
+            self._ine_ready = True
+        else:
+            self._ine_ready = False
+        return restored
 
     def step(self, ext, commit: bool = True):
         """Issue the fused kernel(s).

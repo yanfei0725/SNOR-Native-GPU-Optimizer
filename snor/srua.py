@@ -52,6 +52,11 @@ def is_srua_param(name: str, param: torch.Tensor) -> bool:
         return False
     if param.numel() > 4:
         return False
+    # 2026-12-15 audit: FLC gates and disc/strang/opbasis gates are named
+    # "xxx.gain" (dot) not "_gain"; without this rule they stay BF16 and their
+    # sub-ULP updates are rounded away forever (|w|=0.1 -> ULP 7.8e-4 >> 7e-5).
+    if name.endswith(".gain"):
+        return True
     return any(name.endswith(s) for s in DEFAULT_SUFFIXES)
 
 
@@ -126,24 +131,40 @@ class SRUAManager:
         )
 
     def load_state_dict(self, sd: dict):
+        """从 ckpt 恢复残差。旧 ckpt 注册集合更短时可扩展：按名恢复，新门从 0 起步。"""
         if not sd:
             return
-        ver = int(sd.get("version", 0))
-        if ver != self.version:
+        if int(sd.get("version", PRECISION_VERSION)) != PRECISION_VERSION:
             raise RuntimeError(
-                f"[srua] precision version mismatch: ckpt={ver} current={self.version}")
+                f"[srua] unsupported state version: {sd.get('version')}")
         names = list(sd.get("names", []))
         ress = list(sd.get("residuals", []))
-        if len(names) != len(ress) or len(names) != len(self.params):
+        if len(names) != len(ress):
             raise RuntimeError(
-                f"[srua] registry mismatch: ckpt={len(names)} current={len(self.params)}")
+                f"[srua] state corrupted: names={len(names)} residuals={len(ress)}")
         cur_names = [self.names[id(p)] for p in self.params]
-        if names != cur_names:
-            raise RuntimeError(f"[srua] name order mismatch: {names[:4]} vs {cur_names[:4]}")
-        for p, name, r in zip(self.params, names, ress):
+        if cur_names == names:
+            for p, name, r in zip(self.params, names, ress):
+                if tuple(r.shape) != tuple(p.shape):
+                    raise RuntimeError(f"[srua] shape mismatch for {name}: {tuple(r.shape)}")
+                self.residuals[id(p)].copy_(r.to(self.residuals[id(p)].device))
+            return
+        # 2026-12-15: the registered set can grow (e.g. ".gain" suffix added in
+        # this revision). Restore intersecting residuals by NAME; new gates start
+        # at r=0 (their previously rounded sub-ULP updates cannot be recovered).
+        by_name = dict(zip(names, ress))
+        restored = 0
+        for p in self.params:
+            nm = self.names[id(p)]
+            r = by_name.get(nm)
+            if r is None:
+                continue
             if tuple(r.shape) != tuple(p.shape):
-                raise RuntimeError(f"[srua] shape mismatch for {name}: {tuple(r.shape)}")
+                raise RuntimeError(f"[srua] shape mismatch for {nm}: {tuple(r.shape)}")
             self.residuals[id(p)].copy_(r.to(self.residuals[id(p)].device))
+            restored += 1
+        print(f"[srua] restored {restored}/{len(self.params)} residuals by name "
+              f"(new gates start at 0)", flush=True)
 
     def summary(self) -> dict:
         return dict(enabled=self.enabled, mode=precision_mode(),
@@ -223,3 +244,94 @@ def srua_scalar_delta(p: torch.nn.Parameter, group: dict, opt_state: dict,
     new_w_fp32 = wf * a_g - lr * u * c
     delta = wf - new_w_fp32
     return delta.reshape_as(p)
+
+
+@torch.no_grad()
+def srua_update_scalar_gates(params, group, opt_state, residuals, r_group,
+                             applied_steps):
+    """向量化版本：对一组 numel==1 的 SRUA 门一次算完 BLAPO delta + FP32 残差写回。
+
+    2026-12-15：逐门 Python 调用每个门约 1ms（655 门 = 0.89s/步，opt.step 从
+    0.21s 涨到 0.89s）。这里把同组所有标量门 stack 成 [G] 向量，按 srua_scalar_delta
+    的同一公式一次算完，再写回参数/残差/状态。公式逐项对应，单测与逐门版对照。
+    """
+    if not params:
+        return
+    dev = params[0].device
+    for p in params:
+        st = opt_state[p]
+        if "v_opt" not in st or st["v_opt"].numel() != 1:
+            z = torch.zeros(1, dtype=torch.float32, device=dev)
+            st.update(v_opt=z.clone(), v_raw=z.clone(), d_opt=z.clone(),
+                      d_raw=z.clone(), T=z.clone() + float(group.get("t_min", 1e-8)))
+    eps = float(group.get("eps", 1e-8)); eps_w = float(group.get("eps_w", 1e-8))
+    eps_c = float(group.get("eps_c", 1e-8)); d_safe = float(group.get("d_safe", 1e-8))
+    beta_o = float(group.get("beta_o", 0.95)); beta_r = float(group.get("beta_r", 0.95))
+    c_g = float(group.get("c_g", 1.2)); c_r = float(group.get("c_r", 1.0))
+    kappa = float(group.get("kappa", 0.05)); rho = float(group.get("rho", 1.0))
+    cap_max = float(group.get("cap_max", 1.0)); t_min = float(group.get("t_min", 1e-8))
+    threshold_max = float(group.get("threshold_max", 1e3))
+    delta_rate = float(group.get("delta_rate", 0.05))
+    lr = float(group.get("lr", 1e-3)); wd = float(group.get("weight_decay", 0.0))
+    a_g = min(1.0, max(0.0, 1.0 - lr * wd))
+
+    gf = torch.cat([p.grad.detach().float().reshape(-1) for p in params])
+    wf = torch.cat([p.detach().float().reshape(-1) for p in params])
+    v_opt = torch.cat([opt_state[p]["v_opt"].reshape(-1) for p in params])
+    v_raw = torch.cat([opt_state[p]["v_raw"].reshape(-1) for p in params])
+    d_opt = torch.cat([opt_state[p]["d_opt"].reshape(-1) for p in params])
+    d_raw = torch.cat([opt_state[p]["d_raw"].reshape(-1) for p in params])
+    T_prev = torch.cat([opt_state[p]["T"].reshape(-1) for p in params])
+
+    q_clip = gf.square()
+    q_raw = q_clip
+    vhat_o_prev = v_opt / d_opt.clamp_min(d_safe)
+    vhat_r_prev = v_raw / d_raw.clamp_min(d_safe)
+    T_init = torch.full_like(T_prev, max(t_min, kappa * r_group))
+    T_base = c_g * torch.sqrt(vhat_o_prev + eps)
+    T_target = torch.maximum(
+        torch.maximum(T_base, c_r * torch.sqrt(vhat_r_prev + eps)),
+        T_init).clamp(max=threshold_max)
+    T = torch.where(
+        T_target > T_prev,
+        torch.minimum(T_target, T_prev * (1.0 + delta_rate)),
+        torch.maximum(T_target, T_prev * (1.0 - delta_rate))).clamp(
+            min=t_min, max=threshold_max)
+    gc = gf.clamp(min=-T, max=T)
+    v_opt_n = v_opt * beta_o + q_clip * (1.0 - beta_o)
+    v_raw_n = v_raw * beta_r + q_raw * (1.0 - beta_r)
+    d_opt_n = d_opt * beta_o + (1.0 - beta_o)
+    d_raw_n = d_raw * beta_r + (1.0 - beta_r)
+    vhat_opt = v_opt_n / d_opt_n.clamp_min(d_safe)
+    denom = vhat_opt + eps
+    m_u = q_clip / (denom + eps_c)
+    rw = torch.sqrt((wf.square() + eps_w).clamp_min(0.0))
+    dcap = rho * torch.maximum(rw, torch.tensor(kappa * r_group, device=dev))
+    c = torch.where(m_u <= dcap * dcap, torch.ones_like(m_u),
+                    dcap * torch.rsqrt((m_u + eps_c).clamp_min(0.0))).clamp(max=cap_max)
+    inv = torch.rsqrt(denom.clamp_min(0.0) + eps)
+    u = gc * inv
+    new_w_fp32 = wf * a_g - lr * u * c
+    delta = wf - new_w_fp32
+
+    r_flat = torch.cat([residuals[id(p)].reshape(-1) for p in params]) \
+        if residuals is not None else None
+    if r_flat is not None:
+        z = wf + r_flat - delta
+        new_w = z.to(params[0].dtype)
+        r_new = z - new_w.float()
+    else:
+        new_w = (wf - delta).to(params[0].dtype)
+        r_new = None
+
+    # 写回：参数 / 残差 / 状态（逐门视图切片，无新大张量）
+    for i, p in enumerate(params):
+        p.copy_(new_w[i].reshape_as(p))
+        if r_flat is not None:
+            residuals[id(p)].copy_(r_new[i].reshape_as(residuals[id(p)]))
+        st = opt_state[p]
+        st["v_opt"] = v_opt_n[i].view(1)
+        st["v_raw"] = v_raw_n[i].view(1)
+        st["d_opt"] = d_opt_n[i].view(1)
+        st["d_raw"] = d_raw_n[i].view(1)
+        st["T"] = T[i].view(1)
