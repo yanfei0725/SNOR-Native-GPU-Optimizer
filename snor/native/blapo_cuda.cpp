@@ -22,7 +22,6 @@
     float eps_w, float eps_c, float d_safe, float rho, float cap_max,           \
     float kappa, float t_min, float c_g, float c_r, float delta_rate,           \
     float threshold_max, float tau_s, float tau_h, const float* agg, int use_trust,     \
-    float cx_lambda_max, float cx_ramp,                                                 \
     int threads, int global_finite, int* bad, int stream
 
 void blapo_cuda_step_f32(STEP_ARGS);
@@ -57,8 +56,7 @@ void cuda_step(torch::Tensor ptrs, torch::Tensor boff, torch::Tensor blen,
                double eps_c, double d_safe, double rho, double cap_max, double kappa,
                double t_min, double c_g, double c_r, double delta_rate,
                double threshold_max, double tau_s, double tau_h, torch::Tensor agg,
-               int64_t use_trust, double cx_lambda_max, double cx_ramp,
-               int64_t threads, int64_t global_finite,
+               int64_t use_trust, int64_t threads, int64_t global_finite,
                int64_t dtype, torch::Tensor bad) {
     TORCH_CHECK(ptrs.is_cuda() && ptrs.is_contiguous(), "ptrs must be contiguous CUDA");
     TORCH_CHECK(ptrs.numel() == nblocks * 9, "ptrs size mismatch: ", ptrs.numel(),
@@ -96,8 +94,8 @@ void cuda_step(torch::Tensor ptrs, torch::Tensor boff, torch::Tensor blen,
        (float)beta_o, (float)beta_r, (float)eps, (float)eps_w, (float)eps_c,    \
        (float)d_safe, (float)rho, (float)cap_max, (float)kappa, (float)t_min,   \
        (float)c_g, (float)c_r, (float)delta_rate, (float)threshold_max,         \
-       (float)tau_s, (float)tau_h, agp, (int)use_trust,                  \
-       (float)cx_lambda_max, (float)cx_ramp, th, (int)global_finite, bd, st)
+       (float)tau_s, (float)tau_h, agp, (int)use_trust, th,               \
+       (int)global_finite, bd, st)
 
     if (dtype == 0) {
         DISPATCH_STEP(blapo_cuda_step_f32);

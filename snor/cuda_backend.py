@@ -76,8 +76,7 @@ class CUDABlapo(torch.optim.Optimizer):
                  c_g=1.2, c_r=1.0, delta_rate=0.05, threshold_max=1e3,
                  tau_s=0.2, tau_h=1.5, t_min=1e-8, kappa=0.05,
                  use_trust_ratio=False, exp_weight_decay=False,
-                 global_finite=False, device: int = 0,
-                 cx_lambda_max: float = 0.0, cx_ramp: int = 512):
+                 global_finite=False, device: int = 0):
         groups = build_blapo_groups(params, defaults=dict(
             lr=lr, beta=beta, eps=eps, eps_w=eps_w, eps_c=eps_c, d_safe=d_safe,
             weight_decay=weight_decay, rho=rho, cap_max=cap_max,
@@ -89,9 +88,6 @@ class CUDABlapo(torch.optim.Optimizer):
         self.profile = detect_profile(device)
         self.device_id = device
         self.global_finite = bool(global_finite)
-        self.cx_lambda_max = float(cx_lambda_max)
-        self.cx_ramp_n = max(1, int(cx_ramp))
-        self.cx_age = 0
         self._ext = None
         self._plan_ready = False
         self.applied_steps = 0
@@ -280,15 +276,10 @@ class CUDABlapo(torch.optim.Optimizer):
             g["cap_max"], g["kappa"], g["t_min"], g["c_g"], g["c_r"],
             g["delta_rate"], g["threshold_max"], g["tau_s"], g["tau_h"],
             self.buffers["agg"], int(bool(g.get("use_trust_ratio", False))),
-            float(self.cx_lambda_max),
-            float(min(1.0, self.cx_age / self.cx_ramp_n)
-                  if self.cx_lambda_max > 0.0 else 0.0),
             self.profile["threads"], int(self.global_finite),
             self.meta["dtype"], self.buffers["bad"])
         self.last_skip_all = False
         self.applied_steps += 1
-        if self.cx_lambda_max > 0.0:
-            self.cx_age += 1
         return loss
 
     # ------------------------------------------------------------ persistence
@@ -298,8 +289,6 @@ class CUDABlapo(torch.optim.Optimizer):
                             for k, v in self.buffers.items()}
         sd["_snor_profile"] = dict(self.profile)
         sd["_snor_step"] = self.applied_steps
-        sd["_snor_cx"] = dict(lambda_max=self.cx_lambda_max,
-                              ramp=self.cx_ramp_n, age=self.cx_age)
         sd["_snor_meta"] = dict(nblocks=self.meta["nblocks"],
                                 workers=self.meta["workers"],
                                 dtype=self.meta["dtype"],
@@ -312,12 +301,6 @@ class CUDABlapo(torch.optim.Optimizer):
         state_dict.pop("_snor_profile", None)
         meta = state_dict.pop("_snor_meta", None)
         self.applied_steps = int(state_dict.pop("_snor_step", 0))
-        cx_sd = state_dict.pop("_snor_cx", None)
-        if cx_sd:
-            if (float(cx_sd["lambda_max"]) != self.cx_lambda_max
-                    or int(cx_sd["ramp"]) != self.cx_ramp_n):
-                raise RuntimeError("[snor-cuda] CX 公式配置不匹配，拒绝加载")
-            self.cx_age = int(cx_sd.get("age", 0))
         super().load_state_dict(state_dict)
         if not self._plan_ready:
             self._build_plan()
