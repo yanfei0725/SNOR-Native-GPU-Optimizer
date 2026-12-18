@@ -193,9 +193,21 @@ class _CtypesBlapoExt:
            count, G, total_blocks, W, diag_on)
 
 
-_DLL = Path(os.environ.get(
-    "SNOR_BLAPO_DLL",
-    str(Path(__file__).resolve().parent / "native" / "blapo_ffi.dll")))
+def _default_native_lib() -> Path:
+    """Platform-native BLAPO binary: ELF .so on Linux/WSL, PE .dll on Windows.
+
+    2026-12-18: full WSL migration. native/linux/blapo_ffi.so is built from
+    blapo_ffi.cpp with hipcc 7.17 (gfx1100); version ABI=25261214 matches glue.
+    Explicit SNOR_BLAPO_DLL env overrides for A/B or custom binaries.
+    """
+    root = Path(__file__).resolve().parent / "native"
+    if os.name == "nt":
+        return root / "blapo_ffi.dll"
+    so = root / "linux" / "blapo_ffi.so"
+    return so if so.is_file() else root / "blapo_ffi.dll"
+
+
+_DLL = Path(os.environ.get("SNOR_BLAPO_DLL", str(_default_native_lib())))
 _EXT: Optional[_CtypesBlapoExt] = None
 _WARMED = False
 
