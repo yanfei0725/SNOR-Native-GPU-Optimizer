@@ -23,7 +23,7 @@ from .workload import analyze_groups, small_workload
 
 _I_STRIDE = 6   # pointer fields (int64)
 _X_STRIDE = 6   # index fields (int32): n/dtype/k/nblocks/block_off/gid
-_H_STRIDE = 24
+_H_STRIDE = 32
 
 # ---- persistent-CTA grid size -------------------------------------------
 # The kernel is a grid-stride persistent loop:
@@ -354,8 +354,11 @@ class NativeBlapoPlan:
         self._fp32_arena = torch.zeros(fp32_off, dtype=torch.float32, device=device)
         for name, n in fp32_layout:
             setattr(self, name, self._fp32_arena[fp32_offsets[name]:fp32_offsets[name] + n])
+        srua_ids = getattr(opt, "_srua_ids", set()) or set()
         for gid, g in enumerate(groups):
-            self.rcount[gid] = sum(p.numel() for p in g["params"] if p.requires_grad)
+            self.rcount[gid] = sum(
+                p.numel() for p in g["params"]
+                if p.requires_grad and id(p) not in srua_ids)
 
         # ---- v6 Tiled Group RMS descriptor (one-shot init only) ----
         # Split each parameter tensor into bounded tiles so init no longer
@@ -493,6 +496,13 @@ class NativeBlapoPlan:
                 # 默认 0 => kernel 侧恒等，严格等价旧 BLAPO。
                 float(self.opt.cx_lambda_max) if getattr(self.opt, "cx_enabled", False) else 0.0,
                 0.0,  # ramp 每步由 refresh_hyper 按 cx_age 更新
+                # slot 23/24/25: zero_init_abs_step (native parity with Python ref)
+                float(g.get("zero_init_abs_lr", 1.0)),
+                float(g.get("zero_init_rms", 1e-3)),
+                1.0 if bool(g.get("zero_init_abs_step", False)) else 0.0,
+                # slot 26: min_delta_cap (2026-12-21). trust cap 绝对下限，
+                # 解决小/新参数 rw≈0 -> dcap≈0 -> 步长锁死。0 = 逐位等价旧行为。
+                float(g.get("min_delta_cap", 0.0)),
             ]
             for j, v in enumerate(vals):
                 h[gid * _H_STRIDE + j] = v

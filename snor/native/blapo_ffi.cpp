@@ -114,42 +114,11 @@ __device__ __forceinline__ float b_stored(float v, int dtype) {
 // int32. Group RMS is computed per-block (block_off ~1.46e6, int32-safe).
 #define B_I_STRIDE 6
 #define B_X_STRIDE 6
-#define B_H_STRIDE 24
+#define B_H_STRIDE 32
 // hyper: 0 lr, 1 beta_o, 2 beta_r, 3 eps, 4 eps_c, 5 d_safe, 6 a_g,
 //        7 rho, 8 cap_max, 9 t_min, 10 kappa, 11 tau_s, 12 tau_h,
 //        13 delta_rate, 14 tmax, 15 c_g, 16 c_r, 17 alpha, 18 eps_w,
-//        19 wd0_flag, 20 epsc_eq_eps_flag,
-//        21 cx_lambda_max, 22 cx_ramp (r_t), 23 reserved
-// BLAPO-CX: lambda_max=0 or ramp=0 -> identity (strict BLAPO equivalence).
-__device__ __forceinline__ float b_cx_denom(float denom, float q_clip, float eps,
-                                             float lambda_max, float ramp) {
-    if (lambda_max <= 0.0f || ramp <= 0.0f) return denom;
-    float ratio = q_clip / fmaxf(q_clip + denom + eps, eps);
-    float lambda = fminf(lambda_max, ramp * ratio);
-    // fmaf form: D* = D + lambda*(q_c - D)
-    return fmaf(lambda, q_clip - denom, denom);
-}
-
-// BLAPO-CX FIX: repaired QAP as a bounded multiplier on the FINAL step.
-// Old b_cx_denom was a mathematical no-op: c*inv = dcap/sqrt(q_c+eps_c*D)
-// cancels denom (below float32 ULP).  Feeding q_step only into c (m_u) also
-// fails in the c=1 limit branch (the DEFAULT: dcap~0.02, m_u~1).
-// The only form effective in BOTH trust branches is a gain on inv:
-//     q_step = q_c + lambda*(D - q_c),  gain = sqrt(q_c / q_step)
-// Upper side is naturally bounded (q_step >= (1-lambda)q_c -> gain <= 1.1547
-// at lambda=0.25).  Lower side is UNBOUNDED when D >> q_c (gradient collapse /
-// d_safe dominance), so it is clamped to [0.8, 1.25] -- an unbounded shrink is
-// not "bounded gain".  lambda=0 or ramp=0 => gain==1 EXACTLY (bit-exact hot
-// start).  EMA state keeps original q_c.  See docs/BLAPO_CX_FIX.md.
-__device__ __forceinline__ float b_cx_gain(float q_clip, float denom, float eps,
-                                            float lambda_max, float ramp) {
-    if (lambda_max <= 0.0f || ramp <= 0.0f) return 1.0f;
-    float ratio = q_clip / fmaxf(q_clip + denom + eps, eps);
-    float lambda = fminf(lambda_max, ramp * ratio);
-    float q_step = fmaf(lambda, denom - q_clip, q_clip);
-    float g = rsqrtf(fmaxf(q_step / fmaxf(q_clip, eps), eps));
-    return fminf(1.25f, fmaxf(0.8f, g));
-}
+//        23 zero_init_abs_lr, 24 zero_init_rms, 25 zero_init_abs_step flag
 
 __device__ __forceinline__ u64 b_i(const long long* I, int t, int k) {
     return (u64)I[t * B_I_STRIDE + k];
@@ -498,21 +467,26 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
                 float d_new_o = fmaf(beta_o, d_old_o, (1.0f - beta_o));
                 float vhat = v_opt_n / fmaxf(d_new_o, d_safe);
                 float denom = vhat + eps;
-                // BLAPO-CX FIX: bounded gain on the final inv (see b_cx_gain).
-                // q_clip / denom / m_u / c keep their ORIGINAL BLAPO values;
-                // cx_gain is applied to _mfo_inv after the branch below, so the
-                // step changes in BOTH trust branches.  lambda=0 -> gain==1.
-                float cx_gain = b_cx_gain(q_clip, denom, eps,
-                                          b_h(H, g, 21), b_h(H, g, 22));
                 float m_u = q_clip / (denom + eps_c);
 #if SNOR_TRUST_SQ
                 // A = max(rw2m + eps_w, kappa^2*rg^2) >= 0，dcap^2 = rho^2*A。
                 // 非激活分支因此不再需要独立的 sqrt（rw 只为 dcap 服务）。
                 float _A = fmaxf(rw2m + b_h(H, g, 18), kappa * kappa * rg * rg);
+                // slot 26: min_delta_cap (2026-12-21). 小/新参数 rw≈0 -> dcap≈0
+                // -> 步长被自身RMS锁死。给 cap 绝对下限，让小参数能起步；
+                // 大参数 rw 远大于下限时 max 不变 -> 逐位等价不破坏 parity。
+                // 存的是 cap 本身，平方后比较：dcap^2 = rho^2 * max(_A, (mincap/rho)^2)
+                float _mincap = b_h(H, g, 26);
+                if (_mincap > 0.0f) {
+                    float _mc = _mincap / fmaxf(rho, 1e-6f);
+                    _A = fmaxf(_A, _mc * _mc);
+                }
                 float _dcap2 = rho * rho * _A;
 #else
                 float rw = sqrtf(fmaxf(rw2m + b_h(H, g, 18), 0.0f));
                 float dcap = rho * fmaxf(rw, kappa * rg);
+                float _mincap = b_h(H, g, 26);
+                if (_mincap > 0.0f) dcap = fmaxf(dcap, _mincap);
                 float _dcap2 = dcap * dcap;
 #endif
 #if SNOR_MFO2
@@ -557,9 +531,21 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
                     c = fminf(c, cap_max);
                     _mfo_inv = rsqrtf(fmaxf(denom + eps, 0.0f));
                 }
-                // BLAPO-CX FIX: apply bounded gain to the final inv. Effective
-                // in both trust branches; gain==1 exact when lambda==0.
-                _mfo_inv *= cx_gain;
+                // ---- zero-init absolute step (slot 25 flag; 23=abs_lr, 24=rms) ----
+                // Mirrors Python reference: for blocks with rw < zthr, replace the
+                // relative trust cap with an absolute cap zfac*sqrt(m_u) so zero-init
+                // params can move. Non-zero blocks are bit-identical.
+                if (b_h(H, g, 25) > 0.5f) {
+                    float _zrw = sqrtf(fmaxf(rw2m + b_h(H, g, 18), 0.0f));
+                    if (_zrw < b_h(H, g, 24)) {
+                        float _zdcap = b_h(H, g, 23) * sqrtf(fmaxf(m_u, 0.0f));
+                        float _zc = (m_u <= _zdcap * _zdcap)
+                                        ? 1.0f
+                                        : _zdcap * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
+                        c = fminf(_zc, cap_max);
+                        _mfo_inv = rsqrtf(fmaxf(denom + eps, 0.0f));
+                    }
+                }
 #if SNOR_ALERT_XMUL
                 float alert = (sat_m > tau_s &&
                                v_raw_n + eps > tau_h * fmaxf(v_opt_n + eps, eps))
@@ -569,15 +555,6 @@ __global__ void blapo_block_stats(const long long* I, const int* X, int count,
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
 #endif
                 c *= s_alpha * (1.0f - 0.5f * alert);
-                // Lyapunov guard: gc=clip(g,-T,T) preserves sign so <gc,g>=sum
-                // |gc_i||g_i| >= 0 identically.  Step v=-lr*c*inv*gc therefore
-                // satisfies <v,g> = -lr*c*inv*<gc,g> <= 0 iff lr*c >= 0.
-                // lion alpha (s_alpha<0) is the only way to flip it -> ascent.
-                // Project onto the descent half-space with one scalar fabsf on
-                // the block-level c: |c| keeps the step magnitude, curing both
-                // ascent AND the zero-step stall.  No extra pass / reduction /
-                // per-element work; bit-exact no-op when alpha>=0 (default).
-                c = fabsf(c);
                 cf[b * 2] = c;
                 cf[b * 2 + 1] = _mfo_inv;
                 if (diag_on) bstore_bf(diag, total_blocks + b, q_raw);  // raw_energy BF16
@@ -632,7 +609,7 @@ __global__ void blapo_update(const long long* I, const int* X, int count,
         #if SNOR_WD0
         const bool wd0 = (b_h(H, g, 19) > 0.5f);   // host 精确判定 wd==0
         #endif
-        float step_scale = fabsf(lr) * c * inv;   // λ = η·c'·inv; lr projected via |lr| for Lyapunov guard
+        float step_scale = lr * c * inv;   // λ = η·c'·inv，循环外算一次
 
         float du = 0, w2 = 0;
         for (int j = tid; j < k; j += 256) {
@@ -653,10 +630,10 @@ __global__ void blapo_update(const long long* I, const int* X, int count,
 #else
                     float u = gc * inv;                    // preconditioned: register
                     #if SNOR_WD0
-                    if (wd0) nw = fmaf(-fabsf(lr) * c, u, wv);
-                    else      nw = fmaf(-fabsf(lr) * c, u, wv * ag);         // fused update, FP32
+                    if (wd0) nw = fmaf(-lr * c, u, wv);
+                    else      nw = fmaf(-lr * c, u, wv * ag);         // fused update, FP32
                     #else
-                    nw = fmaf(-fabsf(lr) * c, u, wv * ag);         // fused update, FP32
+                    nw = fmaf(-lr * c, u, wv * ag);         // fused update, FP32
                     #endif
 #endif
                     b_store(pp, i, nw, dtype);
@@ -828,21 +805,26 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
                 float d_new_o = fmaf(be_o, d_old_o, 1.0f - be_o);
                 float vhat = v_opt_n / fmaxf(d_new_o, d_safe);
                 float denom = vhat + eps;
-                // BLAPO-CX FIX: bounded gain on the final inv (see b_cx_gain).
-                // q_clip / denom / m_u / c keep their ORIGINAL BLAPO values;
-                // cx_gain is applied to _mfo_inv after the branch below, so the
-                // step changes in BOTH trust branches.  lambda=0 -> gain==1.
-                float cx_gain = b_cx_gain(q_clip, denom, eps,
-                                          b_h(H, g, 21), b_h(H, g, 22));
                 float m_u = q_clip / (denom + eps_c);
 #if SNOR_TRUST_SQ
                 // A = max(rw2m + eps_w, kappa^2*rg^2) >= 0，dcap^2 = rho^2*A。
                 // 非激活分支因此不再需要独立的 sqrt（rw 只为 dcap 服务）。
                 float _A = fmaxf(rw2m + b_h(H, g, 18), kappa * kappa * rg * rg);
+                // slot 26: min_delta_cap (2026-12-21). 小/新参数 rw≈0 -> dcap≈0
+                // -> 步长被自身RMS锁死。给 cap 绝对下限，让小参数能起步；
+                // 大参数 rw 远大于下限时 max 不变 -> 逐位等价不破坏 parity。
+                // 存的是 cap 本身，平方后比较：dcap^2 = rho^2 * max(_A, (mincap/rho)^2)
+                float _mincap = b_h(H, g, 26);
+                if (_mincap > 0.0f) {
+                    float _mc = _mincap / fmaxf(rho, 1e-6f);
+                    _A = fmaxf(_A, _mc * _mc);
+                }
                 float _dcap2 = rho * rho * _A;
 #else
                 float rw = sqrtf(fmaxf(rw2m + b_h(H, g, 18), 0.0f));
                 float dcap = rho * fmaxf(rw, kappa * rg);
+                float _mincap = b_h(H, g, 26);
+                if (_mincap > 0.0f) dcap = fmaxf(dcap, _mincap);
                 float _dcap2 = dcap * dcap;
 #endif
 #if SNOR_MFO2
@@ -887,9 +869,21 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
                     c = fminf(c, cap_max);
                     _mfo_inv = rsqrtf(fmaxf(denom + eps, 0.0f));
                 }
-                // BLAPO-CX FIX: apply bounded gain to the final inv. Effective
-                // in both trust branches; gain==1 exact when lambda==0.
-                _mfo_inv *= cx_gain;
+                // ---- zero-init absolute step (slot 25 flag; 23=abs_lr, 24=rms) ----
+                // Mirrors Python reference: for blocks with rw < zthr, replace the
+                // relative trust cap with an absolute cap zfac*sqrt(m_u) so zero-init
+                // params can move. Non-zero blocks are bit-identical.
+                if (b_h(H, g, 25) > 0.5f) {
+                    float _zrw = sqrtf(fmaxf(rw2m + b_h(H, g, 18), 0.0f));
+                    if (_zrw < b_h(H, g, 24)) {
+                        float _zdcap = b_h(H, g, 23) * sqrtf(fmaxf(m_u, 0.0f));
+                        float _zc = (m_u <= _zdcap * _zdcap)
+                                        ? 1.0f
+                                        : _zdcap * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
+                        c = fminf(_zc, cap_max);
+                        _mfo_inv = rsqrtf(fmaxf(denom + eps, 0.0f));
+                    }
+                }
 #if SNOR_ALERT_XMUL
                 float alert = (sat_m > tau_s &&
                                v_raw_n + eps > tau_h * fmaxf(v_opt_n + eps, eps))
@@ -899,15 +893,6 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
 #endif
                 c *= s_alpha * (1.0f - 0.5f * alert);
-                // Lyapunov guard: gc=clip(g,-T,T) preserves sign so <gc,g>=sum
-                // |gc_i||g_i| >= 0 identically.  Step v=-lr*c*inv*gc therefore
-                // satisfies <v,g> = -lr*c*inv*<gc,g> <= 0 iff lr*c >= 0.
-                // lion alpha (s_alpha<0) is the only way to flip it -> ascent.
-                // Project onto the descent half-space with one scalar fabsf on
-                // the block-level c: |c| keeps the step magnitude, curing both
-                // ascent AND the zero-step stall.  No extra pass / reduction /
-                // per-element work; bit-exact no-op when alpha>=0 (default).
-                c = fabsf(c);
                 cf[b * 2] = c;
                 cf[b * 2 + 1] = _mfo_inv;
                 vo[b] = v_opt_n;
@@ -929,7 +914,7 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
             #if SNOR_WD0
             const bool wd0 = (b_h(H, g, 19) > 0.5f);   // host 精确判定 wd==0
             #endif
-            float step_scale = fabsf(lr) * c * inv;   // λ = η·c'·inv; Lyapunov descent guard
+            float step_scale = lr * c * inv;   // λ = η·c'·inv
             for (int j = tid; j < k; j += 256) {
                 int i = start + j;
                 if (i < n) {
@@ -946,10 +931,10 @@ __global__ void blapo_s_fused(const long long* I, const int* X, int count,
                     float u = sg[j] * inv;
                     float nw;
                     #if SNOR_WD0
-                    if (wd0) nw = fmaf(-fabsf(lr) * c, u, wv);
-                    else      nw = fmaf(-fabsf(lr) * c, u, wv * ag);
+                    if (wd0) nw = fmaf(-lr * c, u, wv);
+                    else      nw = fmaf(-lr * c, u, wv * ag);
                     #else
-                    nw = fmaf(-fabsf(lr) * c, u, wv * ag);
+                    nw = fmaf(-lr * c, u, wv * ag);
                     #endif
 #endif
                     b_store(pp, i, nw, dtype);
@@ -1160,7 +1145,7 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
         #if SNOR_WD0
         const bool wd0 = (b_h(H, g, 19) > 0.5f);   // host 精确判定 wd==0
         #endif
-        float step_scale = fabsf(lr) * c * inv;   // λ = η·c'·inv; lr projected via |lr| for Lyapunov guard
+        float step_scale = lr * c * inv;   // λ = η·c'·inv，循环外算一次
 
         float du = 0, w2 = 0;
         for (int j = tid; j < k; j += 256) {
@@ -1181,10 +1166,10 @@ __global__ void blapo_update_ine(const long long* I, const int* X, int count,
 #else
                     float u = gc * inv;
                     #if SNOR_WD0
-                    if (wd0) nw = fmaf(-fabsf(lr) * c, u, wv);
-                    else      nw = fmaf(-fabsf(lr) * c, u, wv * ag);   // fused update, FP32
+                    if (wd0) nw = fmaf(-lr * c, u, wv);
+                    else      nw = fmaf(-lr * c, u, wv * ag);   // fused update, FP32
                     #else
-                    nw = fmaf(-fabsf(lr) * c, u, wv * ag);   // fused update, FP32
+                    nw = fmaf(-lr * c, u, wv * ag);   // fused update, FP32
                     #endif
 #endif
                     b_store(pp, i, nw, dtype);        // actual write-back
@@ -1366,21 +1351,26 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                 float d_new_o = fmaf(be_o, d_old_o, 1.0f - be_o);
                 float vhat = v_opt_n / fmaxf(d_new_o, d_safe);
                 float denom = vhat + eps;
-                // BLAPO-CX FIX: bounded gain on the final inv (see b_cx_gain).
-                // q_clip / denom / m_u / c keep their ORIGINAL BLAPO values;
-                // cx_gain is applied to _mfo_inv after the branch below, so the
-                // step changes in BOTH trust branches.  lambda=0 -> gain==1.
-                float cx_gain = b_cx_gain(q_clip, denom, eps,
-                                          b_h(H, g, 21), b_h(H, g, 22));
                 float m_u = q_clip / (denom + eps_c);
 #if SNOR_TRUST_SQ
                 // A = max(rw2m + eps_w, kappa^2*rg^2) >= 0，dcap^2 = rho^2*A。
                 // 非激活分支因此不再需要独立的 sqrt（rw 只为 dcap 服务）。
                 float _A = fmaxf(rw2m + b_h(H, g, 18), kappa * kappa * rg * rg);
+                // slot 26: min_delta_cap (2026-12-21). 小/新参数 rw≈0 -> dcap≈0
+                // -> 步长被自身RMS锁死。给 cap 绝对下限，让小参数能起步；
+                // 大参数 rw 远大于下限时 max 不变 -> 逐位等价不破坏 parity。
+                // 存的是 cap 本身，平方后比较：dcap^2 = rho^2 * max(_A, (mincap/rho)^2)
+                float _mincap = b_h(H, g, 26);
+                if (_mincap > 0.0f) {
+                    float _mc = _mincap / fmaxf(rho, 1e-6f);
+                    _A = fmaxf(_A, _mc * _mc);
+                }
                 float _dcap2 = rho * rho * _A;
 #else
                 float rw = sqrtf(fmaxf(rw2m + b_h(H, g, 18), 0.0f));
                 float dcap = rho * fmaxf(rw, kappa * rg);
+                float _mincap = b_h(H, g, 26);
+                if (_mincap > 0.0f) dcap = fmaxf(dcap, _mincap);
                 float _dcap2 = dcap * dcap;
 #endif
 #if SNOR_MFO2
@@ -1425,9 +1415,21 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                     c = fminf(c, cap_max);
                     _mfo_inv = rsqrtf(fmaxf(denom + eps, 0.0f));
                 }
-                // BLAPO-CX FIX: apply bounded gain to the final inv. Effective
-                // in both trust branches; gain==1 exact when lambda==0.
-                _mfo_inv *= cx_gain;
+                // ---- zero-init absolute step (slot 25 flag; 23=abs_lr, 24=rms) ----
+                // Mirrors Python reference: for blocks with rw < zthr, replace the
+                // relative trust cap with an absolute cap zfac*sqrt(m_u) so zero-init
+                // params can move. Non-zero blocks are bit-identical.
+                if (b_h(H, g, 25) > 0.5f) {
+                    float _zrw = sqrtf(fmaxf(rw2m + b_h(H, g, 18), 0.0f));
+                    if (_zrw < b_h(H, g, 24)) {
+                        float _zdcap = b_h(H, g, 23) * sqrtf(fmaxf(m_u, 0.0f));
+                        float _zc = (m_u <= _zdcap * _zdcap)
+                                        ? 1.0f
+                                        : _zdcap * rsqrtf(fmaxf(m_u + eps_c, 0.0f));
+                        c = fminf(_zc, cap_max);
+                        _mfo_inv = rsqrtf(fmaxf(denom + eps, 0.0f));
+                    }
+                }
 #if SNOR_ALERT_XMUL
                 float alert = (sat_m > tau_s &&
                                v_raw_n + eps > tau_h * fmaxf(v_opt_n + eps, eps))
@@ -1437,11 +1439,6 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                 float alert = (sat_m > tau_s && h > tau_h) ? 1.0f : 0.0f;
 #endif
                 c *= s_alpha * (1.0f - 0.5f * alert);
-                // Lyapunov guard (see the other stat kernels): project the
-                // block-level c onto >= 0; gc is sign-preserving so <gc,g> >= 0
-                // and lr*c >= 0 is exactly the descent condition.  One scalar
-                // fmaxf, no per-element cost, no-op for default alpha>=0.
-                c = fabsf(c);
                 cf[b * 2] = c; cf[b * 2 + 1] = _mfo_inv;
                 vo[b] = v_opt_n; bstore_bf(vr, b, v_raw_n); tp[b] = T;
                 if (diag_on) bstore_bf(diag, total_blocks + b, q_raw);
@@ -1459,7 +1456,7 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
             #if SNOR_WD0
             const bool wd0 = (b_h(H, g, 19) > 0.5f);   // host 精确判定 wd==0
             #endif
-            float step_scale = fabsf(lr) * c * inv;   // λ = η·c'·inv; Lyapunov descent guard
+            float step_scale = lr * c * inv;   // λ = η·c'·inv
             for (int j = tid; j < k; j += 256) {
                 int i = start + j;
                 if (i < n) {
@@ -1472,10 +1469,10 @@ __global__ void blapo_s_fused_ine_impl(const long long* I, const int* X, int cou
                     float u = gc * inv;
                     float nw;
                     #if SNOR_WD0
-                    if (wd0) nw = fmaf(-fabsf(lr) * c, u, wv);
-                    else      nw = fmaf(-fabsf(lr) * c, u, wv * ag);
+                    if (wd0) nw = fmaf(-lr * c, u, wv);
+                    else      nw = fmaf(-lr * c, u, wv * ag);
                     #else
-                    nw = fmaf(-fabsf(lr) * c, u, wv * ag);
+                    nw = fmaf(-lr * c, u, wv * ag);
                     #endif
 #endif
                     b_store(pp, i, nw, dtype);
