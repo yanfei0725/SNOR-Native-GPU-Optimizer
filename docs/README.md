@@ -40,7 +40,12 @@ opt = SNORAdafactor(model.parameters(), lr=1e-4, beta2_decay=-0.8,
 
 | 文件 | 内容 |
 |---|---|
+| `../CHANGELOG.md` | **v1.0 权威更新日志**：2026-12-14 后全部修复（SRUA/零初值/冷启动/低LDS/Tiled init）与数据 |
 | `BLAPO_FORMULAS.md` | **完整公式参考（中英双语）**：逐步推导、每条改写背后的恒等式与实测误差 |
+| `SRUA_PRECISION.md` | SRUA：bf16 亚 ULP 门控冻结的根因、机制与 17 项阻断测试 |
+| `ZEROINIT_ABS_STEP_20261218.md` | 零初值绝对步长模式（打破 trust cap 锁死） |
+| `COLDEST_START_LOCK_FIX_20261221.md` | 冷启动双锁根因与修复（t_min=1e-3 + min_delta_cap） |
+| `LINUX_WSL_BUILD_20261218.md` | WSL/Linux 原生 `.so` 构建与 ABI |
 | `SHARED_NUMERICAL_CONTRACT.md` | **唯一真值源**：公式、状态布局、容差、等价重排开关、未实现项 |
 | `CUDA_BACKEND_STATUS.md` | CUDA 侧交付状态与到 NV 机器后的验收顺序 |
 | `INCREMENTAL_NORM_ENGINE.md` | v5 INE 原理与实测 |

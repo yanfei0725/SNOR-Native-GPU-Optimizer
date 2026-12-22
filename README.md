@@ -6,6 +6,27 @@
 
 ---
 
+## v1.0.0 (2026-12-22) — first tagged release
+
+This release consolidates **every fix landed since 2026-12-14**: SRUA (bf16 sub-ULP gate
+rescue), zero-init absolute step, WSL/Linux native `.so`, v6 Tiled Group RMS init,
+low-LDS BLAPO-S, and the cold-start lock fix (`t_min=1e-3` + `min_delta_cap=0.01`,
+small-param σ=0.001 moved 0.001→2.44 in 40 steps). Native BLAPO step is ~1.8 ms on 55M
+params — the old "15.75 s/step" was an async-timing artifact, not an optimizer problem.
+**Full details, measurements and honest boundaries: [`CHANGELOG.md`](CHANGELOG.md).** Native
+HIP DLL verified on RX 7900 XT/ROCm; CUDA backend is source-adapted but not NV-compiled.
+
+## v1.0.0（2026-12-22）— 首个正式版本
+
+本版本整合 **2026-12-14 以来的全部修复**：SRUA（bf16 亚 ULP 门控救援）、零初值绝对步长、
+WSL/Linux 原生 `.so`、v6 Tiled Group RMS 初始化、低 LDS BLAPO-S、冷启动死锁修复
+（`t_min=1e-3` + `min_delta_cap=0.01`，小参数 σ=0.001 40 步 0.001→2.44）。55M 参数上原生
+BLAPO step 约 1.8 ms —— 旧记录的"15.75 s/step"是异步计时假象，不是优化器问题。
+**完整细节、数据与诚实边界见 [`CHANGELOG.md`](CHANGELOG.md)。** 原生 HIP DLL 已在 RX 7900 XT/ROCm
+实测；CUDA 后端仅源码适配，未在 NV 编译验证。
+
+---
+
 <a name="english"></a>
 ## English
 
